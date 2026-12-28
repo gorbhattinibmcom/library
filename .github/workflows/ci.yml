@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: bookstore
+          POSTGRES_PASSWORD: bookstore
+          POSTGRES_DB: bookstore_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U bookstore -d bookstore_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # Test-only values. The integration suite refuses to run unless the database name contains "test".
+      DATABASE_URL: postgresql://bookstore:bookstore@localhost:5433/bookstore_test?schema=public
+      TEST_DATABASE_URL: postgresql://bookstore:bookstore@localhost:5433/bookstore_test?schema=public
+      JWT_ACCESS_SECRET: ci-only-secret-ci-only-secret-ci-only-secret
+      PAYMENT_WEBHOOK_SECRET: ci-only-webhook-secret
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Integration tests with coverage (real Postgres; thresholds enforced)
+        run: npm run test:int -- --coverage
+      - run: npm run build
