@@ -1,7 +1,8 @@
-import { plainToInstance, Type } from 'class-transformer';
+import { plainToInstance } from 'class-transformer';
 import {
   IsIn,
   IsInt,
+  IsNotEmpty,
   IsNumber,
   IsString,
   Max,
@@ -14,86 +15,82 @@ export class EnvVars {
   @IsIn(['development', 'test', 'production'])
   NODE_ENV: string = 'development';
 
-  @Type(() => Number)
   @IsInt()
+  @Min(1)
+  @Max(65535)
   PORT: number = 3000;
 
-  @IsString()
+  @IsIn(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
   LOG_LEVEL: string = 'info';
 
   @IsString()
+  @IsNotEmpty()
   DATABASE_URL: string;
 
   @IsString()
   @MinLength(32)
   JWT_ACCESS_SECRET: string;
 
-  @Type(() => Number)
+  @IsString()
+  @MinLength(32)
+  JWT_REFRESH_SECRET: string;
+
   @IsInt()
-  @Min(1)
+  @Min(60)
   JWT_ACCESS_TTL_SECONDS: number = 900;
 
-  @Type(() => Number)
   @IsInt()
   @Min(1)
-  REFRESH_TOKEN_TTL_DAYS: number = 7;
+  JWT_REFRESH_TTL_DAYS: number = 7;
 
   @IsString()
   CORS_ORIGINS: string = '';
 
-  @Type(() => Number)
   @IsInt()
   @Min(1)
-  THROTTLE_LIMIT: number = 120;
+  THROTTLE_TTL_MS: number = 60000;
 
-  @Type(() => Number)
   @IsInt()
   @Min(1)
-  THROTTLE_AUTH_LIMIT: number = 10;
+  THROTTLE_LIMIT: number = 100;
 
-  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  AUTH_THROTTLE_LIMIT: number = 10;
+
+  /** Reverse proxies in front of the API; 0 = none. Needed for per-client rate limits behind a proxy. */
   @IsInt()
   @Min(0)
-  TRUST_PROXY: number = 0;
+  @Max(10)
+  TRUST_PROXY_HOPS: number = 0;
 
-  @IsString()
-  @MinLength(3)
-  STORE_CURRENCY: string = 'USD';
-
-  @Type(() => Number)
   @IsNumber()
   @Min(0)
   @Max(1)
   TAX_RATE: number = 0.08;
 
-  @Type(() => Number)
   @IsInt()
   @Min(0)
   SHIPPING_FLAT_CENTS: number = 599;
 
-  @Type(() => Number)
   @IsInt()
   @Min(0)
-  FREE_SHIPPING_THRESHOLD_CENTS: number = 5000;
+  FREE_SHIPPING_OVER_CENTS: number = 5000;
 
   @IsString()
-  @MinLength(16)
+  @MinLength(32)
   PAYMENT_WEBHOOK_SECRET: string;
-
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  PAYMENT_WEBHOOK_TOLERANCE_SECONDS: number = 300;
 }
 
-export function validateEnv(raw: Record<string, unknown>): EnvVars {
-  const config = plainToInstance(EnvVars, raw, { enableImplicitConversion: true });
-  const errors = validateSync(config, { skipMissingProperties: false });
+/** Validates process.env at boot; the app refuses to start on invalid config. */
+export function validateEnv(config: Record<string, unknown>): EnvVars {
+  const instance = plainToInstance(EnvVars, config, { enableImplicitConversion: true });
+  const errors = validateSync(instance, { skipMissingProperties: false });
   if (errors.length > 0) {
     const messages = errors.map(
       (e) => `${e.property}: ${Object.values(e.constraints ?? {}).join(', ')}`,
     );
-    throw new Error(`Invalid environment configuration:\n${messages.join('\n')}`);
+    throw new Error(`Invalid environment configuration -> ${messages.join('; ')}`);
   }
-  return config;
+  return instance;
 }

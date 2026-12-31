@@ -1,58 +1,40 @@
 import { Prisma } from '@prisma/client';
+import { lineTotal } from '../common/money/pricing';
 
-export const ORDER_INCLUDE = {
+export const orderInclude = {
   items: { orderBy: { titleSnapshot: 'asc' } },
   payments: { orderBy: { createdAt: 'asc' } },
 } satisfies Prisma.OrderInclude;
 
-type OrderWithRelations = Prisma.OrderGetPayload<{ include: typeof ORDER_INCLUDE }>;
+export type OrderWithRelations = Prisma.OrderGetPayload<{ include: typeof orderInclude }>;
 
-export function toOrderView(o: OrderWithRelations) {
+export function toOrderView(order: OrderWithRelations) {
   return {
-    id: o.id,
-    orderNumber: o.orderNumber,
-    userId: o.userId,
-    status: o.status,
-    currency: o.currency,
-    subtotalCents: o.subtotalCents,
-    taxCents: o.taxCents,
-    shippingCents: o.shippingCents,
-    totalCents: o.totalCents,
-    shippingAddress: o.shippingAddress,
-    createdAt: o.createdAt,
-    updatedAt: o.updatedAt,
-    items: o.items.map((i) => ({
+    id: order.id,
+    userId: order.userId,
+    status: order.status,
+    currency: order.currency,
+    subtotalCents: order.subtotalCents,
+    taxCents: order.taxCents,
+    shippingCents: order.shippingCents,
+    totalCents: order.totalCents,
+    shippingAddress: order.shippingAddress,
+    items: order.items.map((i) => ({
       bookId: i.bookId,
       title: i.titleSnapshot,
       isbn: i.isbnSnapshot,
       unitPriceCents: i.unitPriceCents,
       quantity: i.quantity,
-      lineTotalCents: i.unitPriceCents * i.quantity,
+      lineTotalCents: lineTotal(i.unitPriceCents, i.quantity),
     })),
-    payments: o.payments.map((p) => ({
+    payments: order.payments.map((p) => ({
       id: p.id,
       status: p.status,
       amountCents: p.amountCents,
       currency: p.currency,
-      failureReason: p.failureReason,
       createdAt: p.createdAt,
     })),
-  };
-}
-
-export type OrderView = ReturnType<typeof toOrderView>;
-
-export function toOrderSummary(
-  o: Prisma.OrderGetPayload<{ include: { _count: { select: { items: true } } } }>,
-) {
-  return {
-    id: o.id,
-    orderNumber: o.orderNumber,
-    userId: o.userId,
-    status: o.status,
-    currency: o.currency,
-    totalCents: o.totalCents,
-    itemLines: o._count.items,
-    createdAt: o.createdAt,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
   };
 }

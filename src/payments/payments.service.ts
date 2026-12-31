@@ -1,47 +1,54 @@
-import { HttpStatus, Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { OrderStatus, Payment, PaymentStatus, Prisma } from '@prisma/client';
-import { AppException, badRequest, conflict, notFound } from '../common/errors/app.exception';
+import { AppException, conflict, notFound } from '../common/errors/app.exception';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { OrdersService } from '../orders/orders.service';
-import { PAYMENT_PROVIDER, PaymentProvider } from './core/payment-provider';
-import { PaymentRefundService } from './core/payment-refund.service';
-import { PayOrderDto, WebhookEventDto } from './dto/payments.dto';
+import { PAYMENT_PROVIDER, PaymentProvider, RefundInput } from './core/payment-provider';
+import { WebhookEventDto } from './dto/payments.dto';
 
-const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_\-:.]{8,128}$/;
-const TX_OPTIONS = { timeout: 15_000, maxWait: 10_000 };
+const isUniqueViolation = (e: unknown) =>
+  e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002';
 
-export type WebhookOutcome = 'PAID' | 'REFUNDED' | 'DUPLICATE' | 'FAILED' | 'IGNORED';
+export const toPaymentView = (p: Payment) => ({
+  id: p.id,
+  orderId: p.orderId,
+  status: p.status,
+  amountCents: p.amountCents,
+  currency: p.currency,
+  provider: p.provider,
+  providerRef: p.providerRef,
+  createdAt: p.createdAt,
+});
 
 @Injectable()
 export class PaymentsService {
+  private readonly logger = new Logger(PaymentsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly orders: OrdersService,
-    private readonly refunds: PaymentRefundService,
     @Inject(PAYMENT_PROVIDER) private readonly provider: PaymentProvider,
   ) {}
 
   /**
-   * Starts a payment for the caller's PENDING order. Idempotent on the `Idempotency-Key` header:
-   * repeating a request returns the stored result and never charges twice.
+   * Starts a payment for a PENDING order. The same Idempotency-Key always returns the same
+   * payment (replayed=true) instead of charging twice. The order is only marked PAID later,
+   * by the provider's webhook.
    */
-  async pay(userId: string, orderId: string, idempotencyKey: string | undefined, dto: PayOrderDto) {
-    if (!idempotencyKey || !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
-      throw badRequest(
-        'IDEMPOTENCY_KEY_REQUIRED',
-        'Send an Idempotency-Key header (8-128 chars: letters, digits, "_", "-", ":", ".")',
-      );
-    }
+  async pay(userId: string, orderId: string, idempotencyKey: string) {
+    const existing = await this.prisma.payment.findUnique({
+      where: { idempotencyKey },
+      include: { order: { select: { userId: true } } },
+    });
+    if (existing) return this.replay(existing, userId, orderId);
+
     const order = await this.prisma.order.findFirst({ where: { id: orderId, userId } });
     if (!order) throw notFound('Order');
-
-    const replay = await this.prisma.payment.findUnique({ where: { idempotencyKey } });
-    if (replay) return this.replay(replay, order);
-
     if (order.status !== OrderStatus.PENDING) {
-      throw conflict('ORDER_NOT_PAYABLE', `Order is ${order.status} and cannot be paid`, {
-        status: order.status,
-      });
+      throw conflict(
+        'ORDER_NOT_PAYABLE',
+        `Order is ${order.status}, only PENDING orders can be paid`,
+      );
     }
 
     let payment: Payment;
@@ -49,128 +56,113 @@ export class PaymentsService {
       payment = await this.prisma.payment.create({
         data: {
           orderId,
-          provider: this.provider.name,
           idempotencyKey,
-          status: PaymentStatus.PENDING,
+          provider: this.provider.name,
           amountCents: order.totalCents,
           currency: order.currency,
         },
       });
     } catch (e) {
-      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
-        // Same key raced with us, or another active payment exists for this order.
-        const existing = await this.prisma.payment.findUnique({ where: { idempotencyKey } });
-        if (existing) return this.replay(existing, order);
-        throw conflict(
-          'PAYMENT_IN_PROGRESS',
-          'A payment for this order is already pending or completed',
-        );
-      }
-      throw e;
+      if (!isUniqueViolation(e)) throw e;
+      // Either the same key raced us (replay it) or the order already has a live payment.
+      const raced = await this.prisma.payment.findUnique({
+        where: { idempotencyKey },
+        include: { order: { select: { userId: true } } },
+      });
+      if (raced) return this.replay(raced, userId, orderId);
+      throw conflict('PAYMENT_IN_PROGRESS', 'This order already has an active payment');
     }
 
-    const result = await this.provider.charge({
-      orderId,
-      amountCents: payment.amountCents,
-      currency: payment.currency,
-      idempotencyKey,
-      paymentMethod: dto.paymentMethod,
-    });
-    await this.prisma.payment.update({
-      where: { id: payment.id },
-      data: { providerRef: result.providerRef },
-    });
-
-    if (result.status === 'SUCCEEDED') {
-      const outcome = await this.confirmSucceeded(payment.id);
-      if (outcome === 'REFUNDED') {
-        throw conflict(
-          'ORDER_NOT_PAYABLE',
-          'Order was cancelled while paying; the payment was refunded',
-        );
-      }
-    } else if (result.status === 'FAILED') {
-      await this.markFailed(payment.id, result.failureReason ?? 'declined');
+    try {
+      const { providerRef } = await this.provider.createPayment({
+        paymentId: payment.id,
+        orderId,
+        amountCents: payment.amountCents,
+        currency: payment.currency,
+        idempotencyKey,
+      });
+      payment = await this.prisma.payment.update({
+        where: { id: payment.id },
+        data: { providerRef },
+      });
+    } catch (err) {
+      this.logger.error(`Provider error for payment ${payment.id}: ${(err as Error).message}`);
+      // Frees the order's single active-payment slot so the customer can retry with a new key.
+      await this.prisma.payment.update({
+        where: { id: payment.id },
+        data: { status: PaymentStatus.FAILED },
+      });
+      throw new AppException(502, 'PAYMENT_PROVIDER_ERROR', 'The payment provider is unavailable');
     }
-    return this.result(payment.id, false);
+    return { payment: toPaymentView(payment), replayed: false };
   }
-
-  /** Handles a verified provider event. Safe to receive more than once. */
-  async handleWebhook(
-    event: WebhookEventDto,
-  ): Promise<{ received: true; outcome: WebhookOutcome }> {
-    const payment = await this.prisma.payment.findFirst({
-      where: { provider: this.provider.name, providerRef: event.data.providerRef },
-    });
-    if (!payment) throw notFound('Payment');
-
-    if (event.type === 'payment.succeeded') {
-      return { received: true, outcome: await this.confirmSucceeded(payment.id) };
-    }
-    const changed = await this.markFailed(payment.id, event.data.failureReason ?? 'failed');
-    return { received: true, outcome: changed ? 'FAILED' : 'IGNORED' };
-  }
-
-  // ---------- internals ----------
 
   /**
-   * PENDING -> SUCCEEDED and order PENDING -> PAID in one transaction. The conditional update makes
-   * the transition happen exactly once. If the order was cancelled meanwhile, the money is returned.
+   * Applies a provider event. Each eventId is processed once (replays are acknowledged and
+   * ignored), and payment + order changes commit together.
    */
-  private async confirmSucceeded(paymentId: string): Promise<'PAID' | 'REFUNDED' | 'DUPLICATE'> {
-    return this.prisma.$transaction(async (tx) => {
-      const claimed = await tx.payment.updateMany({
-        where: { id: paymentId, status: PaymentStatus.PENDING },
-        data: { status: PaymentStatus.SUCCEEDED },
+  async handleWebhook(event: WebhookEventDto) {
+    let lateRefund: RefundInput | undefined;
+    const result = await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.processedWebhookEvent.createMany({
+        data: [{ eventId: event.eventId }],
+        skipDuplicates: true,
       });
-      if (claimed.count === 0) return 'DUPLICATE';
+      if (count === 0) return { received: true, duplicate: true };
 
-      const payment = await tx.payment.findUniqueOrThrow({ where: { id: paymentId } });
-      const order = await tx.order.findUniqueOrThrow({ where: { id: payment.orderId } });
-      if (order.status !== OrderStatus.PENDING) {
-        await this.refunds.refundPayment(tx, payment.id, payment.providerRef);
-        return 'REFUNDED';
+      const payment = await tx.payment.findUnique({ where: { providerRef: event.providerRef } });
+      if (!payment) throw notFound('Payment'); // rolls back the event row so a retry can succeed
+
+      if (event.type === 'payment.failed') {
+        if (payment.status !== PaymentStatus.PENDING) return { received: true, ignored: true };
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: { status: PaymentStatus.FAILED },
+        });
+        return { received: true };
       }
-      await this.orders.transition(order.id, OrderStatus.PAID, 'SYSTEM', tx);
-      return 'PAID';
-    }, TX_OPTIONS);
-  }
 
-  private async markFailed(paymentId: string, reason: string): Promise<boolean> {
-    const res = await this.prisma.payment.updateMany({
-      where: { id: paymentId, status: PaymentStatus.PENDING },
-      data: { status: PaymentStatus.FAILED, failureReason: reason },
+      if (payment.status === PaymentStatus.SUCCEEDED || payment.status === PaymentStatus.REFUNDED) {
+        return { received: true, ignored: true };
+      }
+      const order = await tx.order.findUniqueOrThrow({ where: { id: payment.orderId } });
+      if (payment.status === PaymentStatus.PENDING && order.status === OrderStatus.PENDING) {
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: { status: PaymentStatus.SUCCEEDED },
+        });
+        await this.orders.transition(tx, order.id, OrderStatus.PAID);
+      } else {
+        // The provider took money for a payment we had already closed (e.g. the order was
+        // cancelled meanwhile): the order stays as is and the money goes back.
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: { status: PaymentStatus.REFUNDED },
+        });
+        lateRefund = {
+          providerRef: payment.providerRef!,
+          amountCents: payment.amountCents,
+          currency: payment.currency,
+        };
+      }
+      return { received: true };
     });
-    return res.count > 0;
+    if (lateRefund) await this.orders.issueRefunds([lateRefund]);
+    return result;
   }
 
-  private async replay(existing: Payment, order: { id: string; totalCents: number }) {
-    if (existing.orderId !== order.id || existing.amountCents !== order.totalCents) {
+  private replay(
+    existing: Payment & { order: { userId: string } },
+    userId: string,
+    orderId: string,
+  ) {
+    if (existing.orderId !== orderId || existing.order.userId !== userId) {
       throw new AppException(
-        HttpStatus.UNPROCESSABLE_ENTITY,
+        422,
         'IDEMPOTENCY_KEY_REUSED',
         'This Idempotency-Key was already used for a different request',
       );
     }
-    return this.result(existing.id, true);
-  }
-
-  private async result(paymentId: string, replayed: boolean) {
-    const payment = await this.prisma.payment.findUniqueOrThrow({
-      where: { id: paymentId },
-      include: { order: { select: { id: true, status: true } } },
-    });
-    return {
-      replayed,
-      payment: {
-        id: payment.id,
-        status: payment.status,
-        amountCents: payment.amountCents,
-        currency: payment.currency,
-        failureReason: payment.failureReason,
-        providerRef: payment.providerRef,
-      },
-      order: payment.order,
-    };
+    return { payment: toPaymentView(existing), replayed: true };
   }
 }

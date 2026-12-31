@@ -1,23 +1,18 @@
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { PrismaService } from '../src/common/prisma/prisma.service';
-import { createTestApp, resetDb } from './helpers/app';
+import { createTestApp } from './helpers/app';
 import { bearer, registerUser } from './helpers/auth';
-import { makeBook } from './helpers/catalog';
+import { createBook } from './helpers/catalog';
 
-describe('Cart (integration)', () => {
+describe('cart', () => {
   let app: INestApplication;
-  let prisma: PrismaService;
   const api = () => request(app.getHttpServer());
 
   beforeAll(async () => {
     app = await createTestApp();
-    prisma = app.get(PrismaService);
   });
-  beforeEach(() => resetDb(prisma));
-  afterAll(async () => {
-    await app.close();
-  });
+  afterAll(() => app.close());
 
   it('requires authentication', async () => {
     await api().get('/api/v1/cart').expect(401);
@@ -25,176 +20,160 @@ describe('Cart (integration)', () => {
   });
 
   it('starts empty', async () => {
-    const s = await registerUser(app);
-    const res = await api().get('/api/v1/cart').set(bearer(s)).expect(200);
-    expect(res.body).toEqual({
-      items: [],
-      itemCount: 0,
-      subtotalCents: 0,
-      currency: null,
-      hasIssues: false,
-    });
+    const u = await registerUser(app);
+    const res = await api().get('/api/v1/cart').set(bearer(u)).expect(200);
+    expect(res.body).toMatchObject({ items: [], itemCount: 0, totalCents: 0 });
   });
 
-  it('adds, accumulates, updates and removes items with correct totals', async () => {
-    const s = await registerUser(app);
-    const a = await makeBook(prisma, { title: 'A', priceCents: 1000, stock: 10 });
-    const b = await makeBook(prisma, { title: 'B', priceCents: 250, stock: 10 });
+  it('adds, updates, removes and persists items with computed totals', async () => {
+    const u = await registerUser(app);
+    const b1 = await createBook(app, { priceCents: 1000, stock: 10 });
+    const b2 = await createBook(app, { priceCents: 2500, stock: 10 });
 
     await api()
       .post('/api/v1/cart/items')
-      .set(bearer(s))
-      .send({ bookId: a.id, quantity: 2 })
+      .set(bearer(u))
+      .send({ bookId: b1.id, quantity: 2 })
       .expect(201);
     const added = await api()
       .post('/api/v1/cart/items')
-      .set(bearer(s))
-      .send({ bookId: a.id, quantity: 1 })
+      .set(bearer(u))
+      .send({ bookId: b2.id, quantity: 1 })
       .expect(201);
-    expect(added.body.items).toHaveLength(1);
-    expect(added.body.items[0]).toEqual(
-      expect.objectContaining({ quantity: 3, lineTotalCents: 3000 }),
-    );
+    expect(added.body.subtotalCents).toBe(4500);
+    expect(added.body.shippingCents).toBe(599); // below the 5000 free-shipping threshold
+    expect(added.body.itemCount).toBe(3);
 
-    await api()
+    // adding the same book again increments the line
+    const again = await api()
       .post('/api/v1/cart/items')
-      .set(bearer(s))
-      .send({ bookId: b.id, quantity: 4 })
+      .set(bearer(u))
+      .send({ bookId: b1.id, quantity: 1 })
       .expect(201);
+    expect(again.body.items.find((i: any) => i.bookId === b1.id).quantity).toBe(3);
+
     const updated = await api()
-      .patch(`/api/v1/cart/items/${a.id}`)
-      .set(bearer(s))
-      .send({ quantity: 1 })
+      .patch(`/api/v1/cart/items/${b1.id}`)
+      .set(bearer(u))
+      .send({ quantity: 4 })
       .expect(200);
-    expect(updated.body.subtotalCents).toBe(1000 + 1000);
-    expect(updated.body.itemCount).toBe(5);
+    expect(updated.body.subtotalCents).toBe(4 * 1000 + 2500);
+    expect(updated.body.shippingCents).toBe(0);
 
-    const removed = await api().delete(`/api/v1/cart/items/${a.id}`).set(bearer(s)).expect(200);
-    expect(removed.body.items.map((i: any) => i.bookId)).toEqual([b.id]);
+    // persisted: a fresh GET sees the same cart
+    const fetched = await api().get('/api/v1/cart').set(bearer(u)).expect(200);
+    expect(fetched.body.totalCents).toBe(updated.body.totalCents);
+    expect(fetched.body.checkoutReady).toBe(true);
 
-    await api().delete('/api/v1/cart').set(bearer(s)).expect(204);
-    expect((await api().get('/api/v1/cart').set(bearer(s)).expect(200)).body.items).toEqual([]);
+    const removed = await api().delete(`/api/v1/cart/items/${b2.id}`).set(bearer(u)).expect(200);
+    expect(removed.body.items).toHaveLength(1);
+    await api().delete(`/api/v1/cart/items/${b2.id}`).set(bearer(u)).expect(404);
+
+    await api().delete('/api/v1/cart').set(bearer(u)).expect(204);
+    expect((await api().get('/api/v1/cart').set(bearer(u))).body.items).toEqual([]);
   });
 
-  it('validates stock on add and on update', async () => {
-    const s = await registerUser(app);
-    const book = await makeBook(prisma, { title: 'Scarce', stock: 3 });
-
-    const over = await api()
+  it('validates stock on add and update', async () => {
+    const u = await registerUser(app);
+    const book = await createBook(app, { stock: 3 });
+    const tooMany = await api()
       .post('/api/v1/cart/items')
-      .set(bearer(s))
+      .set(bearer(u))
       .send({ bookId: book.id, quantity: 4 })
       .expect(409);
-    expect(over.body.error.code).toBe('INSUFFICIENT_STOCK');
-    expect(over.body.error.details).toEqual(
-      expect.objectContaining({ requested: 4, available: 3 }),
-    );
-
+    expect(tooMany.body.error).toMatchObject({
+      code: 'INSUFFICIENT_STOCK',
+      details: { requested: 4, available: 3 },
+    });
     await api()
       .post('/api/v1/cart/items')
-      .set(bearer(s))
-      .send({ bookId: book.id, quantity: 2 })
+      .set(bearer(u))
+      .send({ bookId: book.id, quantity: 3 })
       .expect(201);
     await api()
       .post('/api/v1/cart/items')
-      .set(bearer(s))
-      .send({ bookId: book.id, quantity: 2 })
+      .set(bearer(u))
+      .send({ bookId: book.id, quantity: 1 })
       .expect(409);
     await api()
       .patch(`/api/v1/cart/items/${book.id}`)
-      .set(bearer(s))
+      .set(bearer(u))
       .send({ quantity: 4 })
       .expect(409);
-    await api()
-      .patch(`/api/v1/cart/items/${book.id}`)
-      .set(bearer(s))
-      .send({ quantity: 3 })
-      .expect(200);
   });
 
-  it('rejects out-of-stock, deleted and unknown books', async () => {
-    const s = await registerUser(app);
-    const out = await makeBook(prisma, { title: 'Out', stock: 0 });
-    const gone = await makeBook(prisma, { title: 'Gone', deleted: true });
+  it('rejects unavailable books and invalid payloads', async () => {
+    const u = await registerUser(app);
+    const deleted = await createBook(app, { deletedAt: new Date() });
     await api()
       .post('/api/v1/cart/items')
-      .set(bearer(s))
-      .send({ bookId: out.id, quantity: 1 })
-      .expect(409);
-    await api()
-      .post('/api/v1/cart/items')
-      .set(bearer(s))
-      .send({ bookId: gone.id, quantity: 1 })
+      .set(bearer(u))
+      .send({ bookId: deleted.id, quantity: 1 })
       .expect(404);
     await api()
       .post('/api/v1/cart/items')
-      .set(bearer(s))
+      .set(bearer(u))
       .send({ bookId: '00000000-0000-4000-8000-000000000000', quantity: 1 })
       .expect(404);
-  });
-
-  it('validates the payload', async () => {
-    const s = await registerUser(app);
-    const book = await makeBook(prisma, { title: 'V' });
     for (const body of [
-      { bookId: book.id, quantity: 0 },
-      { bookId: book.id, quantity: -1 },
-      { bookId: book.id, quantity: 1.5 },
-      { bookId: book.id, quantity: 101 },
-      { bookId: 'nope', quantity: 1 },
-      { quantity: 1 },
-      { bookId: book.id, quantity: 1, priceCents: 1 }, // clients can never set the price
+      { bookId: 'x', quantity: 1 },
+      { bookId: deleted.id, quantity: 0 },
+      { bookId: deleted.id, quantity: 1.5 },
+      { bookId: deleted.id, quantity: 100 },
+      {},
     ]) {
-      const res = await api().post('/api/v1/cart/items').set(bearer(s)).send(body).expect(400);
-      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+      const res = await api().post('/api/v1/cart/items').set(bearer(u)).send(body).expect(400);
+      expect(res.body.error.code).toBe('VALIDATION_FAILED');
     }
   });
 
-  it('404s when updating or removing a line that is not in the cart', async () => {
-    const s = await registerUser(app);
-    const book = await makeBook(prisma, { title: 'N' });
-    await api()
-      .patch(`/api/v1/cart/items/${book.id}`)
-      .set(bearer(s))
-      .send({ quantity: 1 })
-      .expect(404);
-    await api().delete(`/api/v1/cart/items/${book.id}`).set(bearer(s)).expect(404);
-  });
-
-  it('keeps carts private per user and persists them between requests', async () => {
-    const u1 = await registerUser(app);
-    const u2 = await registerUser(app);
-    const book = await makeBook(prisma, { title: 'Mine' });
+  it('refuses to mix currencies in one cart', async () => {
+    const u = await registerUser(app);
+    const usd = await createBook(app, { currency: 'USD' });
+    const eur = await createBook(app, { currency: 'EUR' });
     await api()
       .post('/api/v1/cart/items')
-      .set(bearer(u1))
-      .send({ bookId: book.id, quantity: 1 })
+      .set(bearer(u))
+      .send({ bookId: usd.id, quantity: 1 })
       .expect(201);
-    expect((await api().get('/api/v1/cart').set(bearer(u2)).expect(200)).body.items).toEqual([]);
-    expect((await api().get('/api/v1/cart').set(bearer(u1)).expect(200)).body.itemCount).toBe(1);
+    const res = await api()
+      .post('/api/v1/cart/items')
+      .set(bearer(u))
+      .send({ bookId: eur.id, quantity: 1 })
+      .expect(409);
+    expect(res.body.error.code).toBe('CURRENCY_MISMATCH');
   });
 
-  it('always shows current prices and flags lines that became unavailable', async () => {
-    const s = await registerUser(app);
-    const a = await makeBook(prisma, { title: 'Repriced', priceCents: 1000, stock: 5 });
-    const b = await makeBook(prisma, { title: 'Withdrawn', stock: 5 });
-    const c = await makeBook(prisma, { title: 'Sold out soon', stock: 5 });
-    for (const book of [a, b, c]) {
-      await api()
-        .post('/api/v1/cart/items')
-        .set(bearer(s))
-        .send({ bookId: book.id, quantity: 2 })
-        .expect(201);
-    }
-    await prisma.book.update({ where: { id: a.id }, data: { priceCents: 1200 } });
-    await prisma.book.update({ where: { id: b.id }, data: { deletedAt: new Date() } });
-    await prisma.book.update({ where: { id: c.id }, data: { stock: 1 } });
+  it('reflects price and stock changes made after an item was added', async () => {
+    const u = await registerUser(app);
+    const book = await createBook(app, { priceCents: 1000, stock: 5 });
+    await api()
+      .post('/api/v1/cart/items')
+      .set(bearer(u))
+      .send({ bookId: book.id, quantity: 3 })
+      .expect(201);
+    await app
+      .get(PrismaService)
+      .book.update({ where: { id: book.id }, data: { priceCents: 1200, stock: 2 } });
+    const res = await api().get('/api/v1/cart').set(bearer(u)).expect(200);
+    expect(res.body.items[0]).toMatchObject({
+      unitPriceCents: 1200,
+      lineTotalCents: 3600,
+      available: false,
+    });
+    expect(res.body.checkoutReady).toBe(false);
+  });
 
-    const res = await api().get('/api/v1/cart').set(bearer(s)).expect(200);
-    const byId = Object.fromEntries(res.body.items.map((i: any) => [i.bookId, i]));
-    expect(byId[a.id]).toEqual(expect.objectContaining({ unitPriceCents: 1200, issue: null }));
-    expect(byId[b.id].issue).toBe('UNAVAILABLE');
-    expect(byId[c.id].issue).toBe('INSUFFICIENT_STOCK');
-    expect(res.body.hasIssues).toBe(true);
+  it('keeps carts private per user', async () => {
+    const a = await registerUser(app);
+    const b = await registerUser(app);
+    const book = await createBook(app);
+    await api()
+      .post('/api/v1/cart/items')
+      .set(bearer(a))
+      .send({ bookId: book.id, quantity: 1 })
+      .expect(201);
+    expect((await api().get('/api/v1/cart').set(bearer(b))).body.items).toEqual([]);
+    await api().delete(`/api/v1/cart/items/${book.id}`).set(bearer(b)).expect(404);
   });
 });

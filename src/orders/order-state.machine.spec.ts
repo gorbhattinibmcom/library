@@ -1,72 +1,53 @@
 import { OrderStatus } from '@prisma/client';
-import { Actor, allowedTransitions, assertTransition, canTransition } from './order-state.machine';
+import { assertTransition, canTransition, ORDER_TRANSITIONS } from './order-state.machine';
 
-const ALL: OrderStatus[] = ['PENDING', 'PAID', 'SHIPPED', 'DELIVERED', 'CANCELLED', 'REFUNDED'];
-const ACTORS: Actor[] = ['CUSTOMER', 'ADMIN', 'SYSTEM'];
+const ALL = Object.values(OrderStatus);
 
-// Every permitted (from, to, actor) triple. Anything not listed here must be rejected.
-const ALLOWED = new Set([
-  'PENDING>PAID:SYSTEM',
-  'PENDING>CANCELLED:CUSTOMER',
-  'PENDING>CANCELLED:ADMIN',
-  'PAID>SHIPPED:ADMIN',
-  'PAID>CANCELLED:ADMIN',
-  'PAID>REFUNDED:ADMIN',
-  'SHIPPED>DELIVERED:ADMIN',
-  'SHIPPED>REFUNDED:ADMIN',
-  'DELIVERED>REFUNDED:ADMIN',
-]);
+const LEGAL: Array<[OrderStatus, OrderStatus]> = [
+  ['PENDING', 'PAID'],
+  ['PENDING', 'CANCELLED'],
+  ['PAID', 'SHIPPED'],
+  ['PAID', 'CANCELLED'],
+  ['PAID', 'REFUNDED'],
+  ['SHIPPED', 'DELIVERED'],
+  ['DELIVERED', 'REFUNDED'],
+];
 
 describe('order state machine', () => {
-  it('permits exactly the documented transitions (full matrix)', () => {
+  it.each(LEGAL)('allows %s -> %s', (from, to) => {
+    expect(canTransition(from, to)).toBe(true);
+    expect(() => assertTransition(from, to)).not.toThrow();
+  });
+
+  it('rejects every other transition', () => {
+    const legal = new Set(LEGAL.map(([f, t]) => `${f}>${t}`));
     for (const from of ALL) {
       for (const to of ALL) {
-        for (const actor of ACTORS) {
-          expect({ from, to, actor, ok: canTransition(from, to, actor) }).toEqual({
-            from,
-            to,
-            actor,
-            ok: ALLOWED.has(`${from}>${to}:${actor}`),
-          });
-        }
+        if (legal.has(`${from}>${to}`)) continue;
+        expect(canTransition(from, to)).toBe(false);
+        expect(() => assertTransition(from, to)).toThrow(/Cannot change order status/);
       }
     }
   });
 
   it('treats CANCELLED and REFUNDED as terminal', () => {
-    for (const actor of ACTORS) {
-      expect(allowedTransitions('CANCELLED', actor)).toEqual([]);
-      expect(allowedTransitions('REFUNDED', actor)).toEqual([]);
+    expect(ORDER_TRANSITIONS.CANCELLED).toEqual([]);
+    expect(ORDER_TRANSITIONS.REFUNDED).toEqual([]);
+  });
+
+  it('cannot skip steps (PENDING -> SHIPPED, PAID -> DELIVERED)', () => {
+    expect(canTransition('PENDING', 'SHIPPED')).toBe(false);
+    expect(canTransition('PAID', 'DELIVERED')).toBe(false);
+  });
+
+  it('reports the allowed targets in the error', () => {
+    try {
+      assertTransition('SHIPPED', 'PAID');
+      fail('expected throw');
+    } catch (e: any) {
+      expect(e.code).toBe('INVALID_TRANSITION');
+      expect(e.details).toMatchObject({ from: 'SHIPPED', to: 'PAID', allowed: ['DELIVERED'] });
+      expect(e.getStatus()).toBe(409);
     }
-  });
-
-  it('never lets a customer ship, deliver, refund or cancel a paid order', () => {
-    expect(canTransition('PAID', 'CANCELLED', 'CUSTOMER')).toBe(false);
-    expect(canTransition('PAID', 'SHIPPED', 'CUSTOMER')).toBe(false);
-    expect(canTransition('SHIPPED', 'DELIVERED', 'CUSTOMER')).toBe(false);
-  });
-
-  it('only the payment system can mark an order PAID', () => {
-    expect(canTransition('PENDING', 'PAID', 'ADMIN')).toBe(false);
-    expect(canTransition('PENDING', 'PAID', 'CUSTOMER')).toBe(false);
-  });
-
-  it('lists allowed targets per actor', () => {
-    expect(allowedTransitions('PAID', 'ADMIN').sort()).toEqual([
-      'CANCELLED',
-      'REFUNDED',
-      'SHIPPED',
-    ]);
-    expect(allowedTransitions('PENDING', 'CUSTOMER')).toEqual(['CANCELLED']);
-  });
-
-  it('assertTransition throws a 409 INVALID_STATE_TRANSITION with details', () => {
-    expect(() => assertTransition('DELIVERED', 'PAID', 'SYSTEM')).toThrow(
-      expect.objectContaining({
-        code: 'INVALID_STATE_TRANSITION',
-        details: { from: 'DELIVERED', to: 'PAID', allowed: [] },
-      }),
-    );
-    expect(() => assertTransition('PENDING', 'CANCELLED', 'CUSTOMER')).not.toThrow();
   });
 });

@@ -1,22 +1,18 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
-import { IsNotEmpty, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsNotEmpty, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
+
+const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 
 export class CreateCategoryDto {
   @ApiProperty()
+  @Transform(trim)
   @IsString()
   @IsNotEmpty()
   @MaxLength(100)
   name: string;
 
-  @ApiPropertyOptional({ description: 'Defaults to a slug derived from the name' })
-  @IsOptional()
-  @Matches(/^[a-z0-9]+(-[a-z0-9]+)*$/, {
-    message: 'slug must be lowercase letters, digits and hyphens',
-  })
-  @MaxLength(100)
-  slug?: string;
-
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ description: 'Optional parent category' })
   @IsOptional()
   @IsUUID()
   parentId?: string;

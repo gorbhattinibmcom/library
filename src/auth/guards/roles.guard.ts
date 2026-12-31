@@ -4,6 +4,7 @@ import { Role } from '@prisma/client';
 import { forbidden } from '../../common/errors/app.exception';
 import { ROLES_KEY } from '../decorators/roles.decorator';
 
+/** Enforces @Roles(...) when present; routes without @Roles only need authentication. */
 @Injectable()
 export class RolesGuard implements CanActivate {
   constructor(private readonly reflector: Reflector) {}

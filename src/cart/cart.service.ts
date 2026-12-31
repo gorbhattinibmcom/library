@@ -1,94 +1,104 @@
 import { Injectable } from '@nestjs/common';
-import { conflict, notFound } from '../common/errors/app.exception';
+import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
+import { badRequest, conflict, notFound } from '../common/errors/app.exception';
+import { pricingConfigFrom } from '../common/money/pricing';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { CART_INCLUDE, CartView, toCartView } from './cart.view';
-import { AddCartItemDto, UpdateCartItemDto } from './dto/cart.dto';
+import { EnvVars } from '../config/env.validation';
+import { cartInclude, toCartView } from './cart.view';
+import { AddCartItemDto, MAX_LINE_QUANTITY, UpdateCartItemDto } from './dto/cart.dto';
 
 @Injectable()
 export class CartService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: ConfigService<EnvVars, true>,
+  ) {}
 
-  async get(userId: string): Promise<CartView> {
-    const cart = await this.prisma.cart.findUnique({ where: { userId }, include: CART_INCLUDE });
-    return toCartView(cart);
+  async getCart(userId: string) {
+    const cart = await this.prisma.cart.findUnique({ where: { userId }, include: cartInclude });
+    return toCartView(cart, pricingConfigFrom(this.config));
   }
 
-  async addItem(userId: string, dto: AddCartItemDto): Promise<CartView> {
-    const book = await this.prisma.book.findFirst({ where: { id: dto.bookId, deletedAt: null } });
-    if (!book) throw notFound('Book');
-
-    const cart = await this.ensureCart(userId);
-    const existing = await this.prisma.cartItem.findUnique({
-      where: { cartId_bookId: { cartId: cart.id, bookId: book.id } },
+  async addItem(userId: string, dto: AddCartItemDto) {
+    await this.prisma.$transaction(async (tx) => {
+      const cart = await this.ensureCart(tx, userId);
+      const book = await this.requireBook(tx, dto.bookId);
+      const existing = await tx.cartItem.findUnique({
+        where: { cartId_bookId: { cartId: cart.id, bookId: book.id } },
+      });
+      const quantity = (existing?.quantity ?? 0) + dto.quantity;
+      this.assertQuantity(book, quantity);
+      await this.assertSameCurrency(tx, cart.id, book);
+      await tx.cartItem.upsert({
+        where: { cartId_bookId: { cartId: cart.id, bookId: book.id } },
+        create: { cartId: cart.id, bookId: book.id, quantity },
+        update: { quantity },
+      });
     });
-    await this.assertSingleCurrency(cart.id, book.currency);
+    return this.getCart(userId);
+  }
 
-    const quantity = (existing?.quantity ?? 0) + dto.quantity;
-    this.assertStock(book, quantity);
-
-    await this.prisma.cartItem.upsert({
-      where: { cartId_bookId: { cartId: cart.id, bookId: book.id } },
-      update: { quantity },
-      create: { cartId: cart.id, bookId: book.id, quantity },
+  async updateItem(userId: string, bookId: string, dto: UpdateCartItemDto) {
+    await this.prisma.$transaction(async (tx) => {
+      const cart = await this.ensureCart(tx, userId);
+      const item = await tx.cartItem.findUnique({
+        where: { cartId_bookId: { cartId: cart.id, bookId } },
+      });
+      if (!item) throw notFound('Cart item');
+      const book = await this.requireBook(tx, bookId);
+      this.assertQuantity(book, dto.quantity);
+      await tx.cartItem.update({ where: { id: item.id }, data: { quantity: dto.quantity } });
     });
-    return this.get(userId);
+    return this.getCart(userId);
   }
 
-  async updateItem(userId: string, bookId: string, dto: UpdateCartItemDto): Promise<CartView> {
-    const item = await this.findItem(userId, bookId);
-    const book = await this.prisma.book.findFirst({ where: { id: bookId, deletedAt: null } });
-    if (!book) throw conflict('BOOK_UNAVAILABLE', 'This book is no longer available');
-    this.assertStock(book, dto.quantity);
-    await this.prisma.cartItem.update({ where: { id: item.id }, data: { quantity: dto.quantity } });
-    return this.get(userId);
+  async removeItem(userId: string, bookId: string) {
+    const cart = await this.prisma.cart.findUnique({ where: { userId } });
+    const removed = cart
+      ? await this.prisma.cartItem.deleteMany({ where: { cartId: cart.id, bookId } })
+      : { count: 0 };
+    if (removed.count === 0) throw notFound('Cart item');
+    return this.getCart(userId);
   }
 
-  async removeItem(userId: string, bookId: string): Promise<CartView> {
-    const item = await this.findItem(userId, bookId);
-    await this.prisma.cartItem.delete({ where: { id: item.id } });
-    return this.get(userId);
-  }
-
-  async clear(userId: string): Promise<void> {
+  async clear(userId: string) {
     await this.prisma.cartItem.deleteMany({ where: { cart: { userId } } });
   }
 
-  // ---------- internals ----------
-
-  private ensureCart(userId: string) {
-    return this.prisma.cart.upsert({ where: { userId }, update: {}, create: { userId } });
+  private ensureCart(tx: Prisma.TransactionClient, userId: string) {
+    return tx.cart.upsert({ where: { userId }, create: { userId }, update: {} });
   }
 
-  private async findItem(userId: string, bookId: string) {
-    const item = await this.prisma.cartItem.findFirst({ where: { bookId, cart: { userId } } });
-    if (!item) throw notFound('Cart item');
-    return item;
+  private async requireBook(tx: Prisma.TransactionClient, bookId: string) {
+    const book = await tx.book.findFirst({ where: { id: bookId, deletedAt: null } });
+    if (!book) throw notFound('Book');
+    return book;
   }
 
-  private assertStock(book: { id: string; title: string; stock: number }, quantity: number) {
-    if (quantity > book.stock) {
-      throw conflict(
-        'INSUFFICIENT_STOCK',
-        `Only ${book.stock} copies of "${book.title}" available`,
-        {
-          bookId: book.id,
-          requested: quantity,
-          available: book.stock,
-        },
-      );
+  private assertQuantity(book: { stock: number }, quantity: number) {
+    if (quantity > MAX_LINE_QUANTITY) {
+      throw badRequest('QUANTITY_LIMIT', `At most ${MAX_LINE_QUANTITY} copies per book`);
+    }
+    if (book.stock < quantity) {
+      throw conflict('INSUFFICIENT_STOCK', 'Not enough copies in stock', {
+        requested: quantity,
+        available: book.stock,
+      });
     }
   }
 
-  /** A cart (and therefore an order) holds a single currency. */
-  private async assertSingleCurrency(cartId: string, currency: string) {
-    const other = await this.prisma.cartItem.findFirst({
-      where: { cartId, book: { currency: { not: currency } } },
-      select: { id: true },
+  /** An order has a single currency, so a cart cannot mix currencies. */
+  private async assertSameCurrency(
+    tx: Prisma.TransactionClient,
+    cartId: string,
+    book: { id: string; currency: string },
+  ) {
+    const other = await tx.cartItem.findFirst({
+      where: { cartId, bookId: { not: book.id }, book: { currency: { not: book.currency } } },
     });
     if (other) {
-      throw conflict('CURRENCY_MISMATCH', 'All items in a cart must use the same currency', {
-        currency,
-      });
+      throw conflict('CURRENCY_MISMATCH', 'All items in a cart must use the same currency');
     }
   }
 }

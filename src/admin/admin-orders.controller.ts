@@ -1,9 +1,9 @@
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { Prisma, Role } from '@prisma/client';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Query } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Role } from '@prisma/client';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { OrdersService } from '../orders/orders.service';
-import { AdminListOrdersQueryDto, TransitionOrderDto } from './dto/admin-orders.dto';
+import { ListAdminOrdersQueryDto, UpdateOrderStatusDto } from './dto/admin-orders.dto';
 
 @ApiTags('admin')
 @ApiBearerAuth()
@@ -13,29 +13,20 @@ export class AdminOrdersController {
   constructor(private readonly orders: OrdersService) {}
 
   @Get()
-  list(@Query() query: AdminListOrdersQueryDto) {
-    const where: Prisma.OrderWhereInput = {
-      ...(query.status && { status: query.status }),
-      ...(query.userId && { userId: query.userId }),
-      ...((query.from || query.to) && {
-        createdAt: {
-          ...(query.from && { gte: new Date(query.from) }),
-          ...(query.to && { lte: new Date(query.to) }),
-        },
-      }),
-    };
-    return this.orders.listAll(where, query);
+  @ApiOperation({ summary: 'List all orders, optionally by status' })
+  list(@Query() query: ListAdminOrdersQueryDto) {
+    return this.orders.listAll(query, query.status);
   }
 
   @Get(':id')
+  @ApiOperation({ summary: 'Order detail (any customer)' })
   get(@Param('id', ParseUUIDPipe) id: string) {
     return this.orders.getAny(id);
   }
 
-  @Post(':id/transition')
-  @HttpCode(200)
-  async transition(@Param('id', ParseUUIDPipe) id: string, @Body() dto: TransitionOrderDto) {
-    await this.orders.transition(id, dto.to, 'ADMIN');
-    return this.orders.getAny(id);
+  @Patch(':id/status')
+  @ApiOperation({ summary: 'Change order status (validated by the state machine)' })
+  setStatus(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateOrderStatusDto) {
+    return this.orders.changeStatus(id, dto.status);
   }
 }

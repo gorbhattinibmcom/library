@@ -1,55 +1,26 @@
-import { HttpStatus } from '@nestjs/common';
 import { OrderStatus } from '@prisma/client';
-import { AppException } from '../common/errors/app.exception';
+import { conflict } from '../common/errors/app.exception';
 
-/** Who is asking for the transition. SYSTEM = payment events. */
-export type Actor = 'CUSTOMER' | 'ADMIN' | 'SYSTEM';
-
-/**
- * PENDING ──pay──▶ PAID ──▶ SHIPPED ──▶ DELIVERED
- *    │               │         │            │
- *    └─▶ CANCELLED ◀─┘         └──▶ REFUNDED ◀┘   (PAID ─▶ REFUNDED too)
- *
- * CANCELLED and REFUNDED are terminal.
- */
-const TRANSITIONS: Record<OrderStatus, Partial<Record<OrderStatus, Actor[]>>> = {
-  PENDING: {
-    PAID: ['SYSTEM'],
-    CANCELLED: ['CUSTOMER', 'ADMIN'],
-  },
-  PAID: {
-    SHIPPED: ['ADMIN'],
-    CANCELLED: ['ADMIN'],
-    REFUNDED: ['ADMIN'],
-  },
-  SHIPPED: {
-    DELIVERED: ['ADMIN'],
-    REFUNDED: ['ADMIN'],
-  },
-  DELIVERED: {
-    REFUNDED: ['ADMIN'],
-  },
-  CANCELLED: {},
-  REFUNDED: {},
+/** Single source of truth for which order status changes are legal. */
+export const ORDER_TRANSITIONS: Record<OrderStatus, readonly OrderStatus[]> = {
+  [OrderStatus.PENDING]: [OrderStatus.PAID, OrderStatus.CANCELLED],
+  [OrderStatus.PAID]: [OrderStatus.SHIPPED, OrderStatus.CANCELLED, OrderStatus.REFUNDED],
+  [OrderStatus.SHIPPED]: [OrderStatus.DELIVERED],
+  [OrderStatus.DELIVERED]: [OrderStatus.REFUNDED],
+  [OrderStatus.CANCELLED]: [],
+  [OrderStatus.REFUNDED]: [],
 };
 
-export function canTransition(from: OrderStatus, to: OrderStatus, actor: Actor): boolean {
-  return TRANSITIONS[from][to]?.includes(actor) ?? false;
+export function canTransition(from: OrderStatus, to: OrderStatus): boolean {
+  return ORDER_TRANSITIONS[from].includes(to);
 }
 
-export function allowedTransitions(from: OrderStatus, actor: Actor): OrderStatus[] {
-  return (Object.keys(TRANSITIONS[from]) as OrderStatus[]).filter((to) =>
-    canTransition(from, to, actor),
-  );
-}
-
-export function assertTransition(from: OrderStatus, to: OrderStatus, actor: Actor): void {
-  if (!canTransition(from, to, actor)) {
-    throw new AppException(
-      HttpStatus.CONFLICT,
-      'INVALID_STATE_TRANSITION',
-      `Order cannot move from ${from} to ${to}`,
-      { from, to, allowed: allowedTransitions(from, actor) },
-    );
+export function assertTransition(from: OrderStatus, to: OrderStatus): void {
+  if (!canTransition(from, to)) {
+    throw conflict('INVALID_TRANSITION', `Cannot change order status from ${from} to ${to}`, {
+      from,
+      to,
+      allowed: ORDER_TRANSITIONS[from],
+    });
   }
 }

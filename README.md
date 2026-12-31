@@ -1,95 +1,112 @@
 # Bookstore Backend
 
-REST API for an eCommerce bookstore: catalog and search, carts, orders with oversell-safe inventory, idempotent mock payments with a signed webhook, reviews, and an admin API.
+REST API for an online bookstore: catalog and search, accounts, cart, checkout and orders, inventory, mocked payments, reviews, and admin management.
 
-**Stack:** Node.js 20 · TypeScript · NestJS 10 · PostgreSQL 16 · Prisma 5 · JWT (argon2id, rotating refresh tokens) · Jest + Supertest · Docker.
-
-- Design and decisions: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- Security review (OWASP API Top 10): [`docs/SECURITY.md`](docs/SECURITY.md)
-- Interactive API docs (Swagger UI): `http://localhost:3000/api/docs`
+Stack: Node.js 20, TypeScript (strict), NestJS 10, PostgreSQL 16, Prisma, JWT + argon2, Jest + Supertest. The design rationale is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Quick start (Docker)
 
 ```bash
-docker compose up --build -d api          # starts Postgres, applies migrations, starts the API
-docker compose run --rm api node dist/prisma/seed.js   # optional: 62 books, 1 admin, 1 customer
-curl http://localhost:3000/health
+cp .env.example .env          # then replace every "change-me" secret
+docker compose up --build     # starts Postgres and the API
 ```
 
-Seeded logins (override with `SEED_*` env vars): `admin@bookstore.local` / `ChangeMe!12345`, `customer@bookstore.local` / `Customer!12345`.
-The compose file contains **development-only** secrets. Set `JWT_ACCESS_SECRET` and `PAYMENT_WEBHOOK_SECRET` in your shell or an `.env` file for anything else.
+On start, the API container applies migrations (`prisma migrate deploy`). To load the sample catalog (56 books, categories, authors, publishers) and an admin user, set `SEED_ON_START=true` in `.env`, or run the seed once against the running stack:
+
+```bash
+docker compose exec -e SEED_ADMIN_PASSWORD='choose-a-password' api node dist/prisma/seed.js
+```
+
+The seed is idempotent. The admin email defaults to `admin@bookstore.local` (override with `SEED_ADMIN_EMAIL`). If `SEED_ADMIN_PASSWORD` is not set, a random password is generated and printed once.
+
+- API: <http://localhost:3000/api/v1>
+- Swagger UI / OpenAPI: <http://localhost:3000/api/docs>
+- Health check: <http://localhost:3000/health>
 
 ## Local development (without Docker for the API)
 
+Requires Node.js 20+ and a Postgres 16 database.
+
 ```bash
-cp .env.example .env                 # adjust values; never commit .env
-docker compose up -d db              # Postgres on :5432
+cp .env.example .env          # set DATABASE_URL to your database
 npm ci
-npx prisma migrate deploy
-npm run seed
+npx prisma migrate deploy     # apply migrations
+npm run seed                  # optional sample data
 npm run start:dev
 ```
 
-## Scripts
+### Configuration
+
+All configuration comes from environment variables, validated at boot (the app refuses to start on invalid values). See [`.env.example`](.env.example) for the full list: database, JWT secrets and TTLs, CORS allow-list, rate limits, tax and shipping, and the payment webhook secret. Secrets must be at least 32 characters.
+
+## Testing and quality checks
 
 | Command | What it does |
 |---|---|
-| `npm run lint` / `npm run format` | ESLint / Prettier |
+| `npm run lint` | ESLint |
+| `npm run format:check` | Prettier check |
 | `npm run typecheck` | `tsc --noEmit` |
-| `npm test` / `npm run test:cov` | Unit tests (no DB) / with coverage thresholds (80% statements) |
-| `npm run test:int` | Integration tests against a real Postgres (see below) |
 | `npm run build` | Compile to `dist/` |
-| `npm run migrate:deploy` / `npm run seed` | Apply migrations / load seed data |
+| `npm test` / `npm run test:cov` | Unit tests (no database), with a coverage threshold of 80% on services |
+| `npm run test:int` | Integration tests (Supertest against a real Postgres) |
 
-### Integration tests
-
-They need a throwaway Postgres on port 5433 (the suite refuses to run unless the database name contains `test`, because it truncates tables):
+Integration tests need a **disposable** Postgres database, because they apply migrations and write data. Point `DATABASE_URL` at it:
 
 ```bash
-docker compose --profile test up -d db-test
-npm run test:int          # migrations are applied by the suite; override with TEST_DATABASE_URL
+docker run -d --name bookstore-test-db -p 5433:5432 \
+  -e POSTGRES_USER=bookstore -e POSTGRES_PASSWORD=bookstore -e POSTGRES_DB=bookstore_test postgres:16-alpine
+
+# PowerShell: $env:DATABASE_URL = "postgresql://bookstore:bookstore@localhost:5433/bookstore_test?schema=public"
+export DATABASE_URL="postgresql://bookstore:bookstore@localhost:5433/bookstore_test?schema=public"
+npm run test:int
 ```
 
-## Configuration
+The integration suites cover the full customer flow (register, login, search, cart, checkout, pay, webhook, view order), RBAC, validation, rate limiting, and concurrency: two parallel checkouts of the last copy of a book produce exactly one success and one `409`.
 
-All configuration comes from environment variables and is validated at startup (see [`.env.example`](.env.example) and `src/config/env.validation.ts`). The app fails fast if a required secret is missing or too short.
-
-| Variable | Purpose | Default |
-|---|---|---|
-| `DATABASE_URL` | Postgres connection string | required |
-| `JWT_ACCESS_SECRET` | ≥ 32 chars | required |
-| `PAYMENT_WEBHOOK_SECRET` | ≥ 16 chars, HMAC key for webhooks | required |
-| `CORS_ORIGINS` | Comma-separated allow-list | none (no cross-origin) |
-| `THROTTLE_LIMIT` / `THROTTLE_AUTH_LIMIT` | Requests per minute per IP, general / `/auth/*` | 120 / 10 |
-| `TRUST_PROXY` | Number of reverse proxies in front of the API | 0 |
-| `TAX_RATE`, `SHIPPING_FLAT_CENTS`, `FREE_SHIPPING_THRESHOLD_CENTS`, `STORE_CURRENCY` | Pricing | 0.08, 599, 5000, USD |
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, format check, type-check, build and unit tests; the integration tests against a Postgres service container; and a Docker image build.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     Client[Web / Mobile client] -->|HTTPS JSON| API
+
     subgraph API[NestJS API]
         direction TB
         MW[Helmet · CORS · Throttler · Pino · ValidationPipe · ExceptionFilter]
-        MW --> Auth[auth / users]
-        MW --> Catalog[books · authors · categories]
-        MW --> Cart[cart]
-        MW --> Orders[orders]
-        MW --> Pay[payments]
-        MW --> Rev[reviews]
-        MW --> Admin[admin]
-        Orders --> Inv[inventory]
-        Orders --> Pay
+        Auth[auth]
+        Users[users]
+        Books[books / authors / categories]
+        Cart[cart]
+        Orders[orders]
+        Inv[inventory]
+        Pay[payments]
+        Rev[reviews]
+        Admin[admin]
+        Prisma[(PrismaService)]
+        MW --> Auth & Users & Books & Cart & Orders & Pay & Rev & Admin
+        Orders --> Inv
+        Orders --> Cart
+        Auth & Users & Books & Cart & Orders & Inv & Pay & Rev & Admin --> Prisma
     end
-    Pay -->|PaymentProvider| Mock[MockPaymentProvider]
+
+    Pay -->|PaymentProvider interface| Mock[MockPaymentProvider]
     Mock -.signed webhook.-> Pay
-    API --> PG[(PostgreSQL)]
+    Prisma --> PG[(PostgreSQL)]
 ```
 
-Only `inventory` changes `Book.stock`. Overselling is prevented by a conditional `UPDATE … WHERE stock >= qty` inside the checkout transaction (row lock + `CHECK (stock >= 0)` backstop), so two concurrent checkouts of the last copy give exactly one success. Order status changes go through a pure state machine with optimistic locking.
+Key points:
 
-### Data model
+- **Money** is stored as integer cents plus a currency code. Tax (`TAX_RATE`) and flat shipping (`SHIPPING_FLAT_CENTS`, free over `FREE_SHIPPING_OVER_CENTS`) are computed server-side and snapshotted on the order.
+- **Inventory** is the only code that changes `Book.stock`. Checkout reserves stock with a conditional `UPDATE ... WHERE stock >= qty` inside one transaction, so concurrent checkouts cannot oversell. Cancelling an order restores stock.
+- **Order state machine**: `PENDING → PAID → SHIPPED → DELIVERED`, with `CANCELLED` and `REFUNDED` branches. Invalid transitions return `409 INVALID_STATE_TRANSITION`.
+- **Payments** sit behind a `PaymentProvider` interface with a mock implementation. `POST /orders/:id/pay` requires an `Idempotency-Key` header; the provider calls back through `POST /payments/webhook`, authenticated by an HMAC-SHA256 signature (`X-Webhook-Signature: sha256=<hex>` over the raw body, secret `PAYMENT_WEBHOOK_SECRET`). Webhook events are deduplicated by `eventId`.
+- **Auth**: short-lived access JWT plus rotating refresh tokens stored hashed; roles `CUSTOMER` and `ADMIN`. Registration always creates a customer; admins come from the seed script.
+- **Errors** always look like `{ "error": { "code", "message", "details" } }`. Logs are structured JSON (pino) with credentials redacted.
+- **Reviews** require a verified purchase and maintain `Book.ratingAvg` / `ratingCount`.
+- Catalog entities (books, authors, categories) use soft deletes.
+
+## Data model
 
 ```mermaid
 erDiagram
@@ -98,100 +115,183 @@ erDiagram
     USER ||--o| CART : has
     USER ||--o{ ORDER : places
     USER ||--o{ REVIEW : writes
+
     PUBLISHER ||--o{ BOOK : publishes
-    BOOK }o--o{ AUTHOR : "BOOK_AUTHOR"
-    BOOK }o--o{ CATEGORY : "BOOK_CATEGORY"
+    BOOK ||--o{ BOOK_AUTHOR : ""
+    AUTHOR ||--o{ BOOK_AUTHOR : ""
+    BOOK ||--o{ BOOK_CATEGORY : ""
+    CATEGORY ||--o{ BOOK_CATEGORY : ""
     CATEGORY ||--o{ CATEGORY : parent
+
     CART ||--o{ CART_ITEM : contains
-    BOOK ||--o{ CART_ITEM : in
+    BOOK ||--o{ CART_ITEM : "in"
+
     ORDER ||--|{ ORDER_ITEM : contains
     BOOK ||--o{ ORDER_ITEM : "snapshot of"
     ORDER ||--o{ PAYMENT : "paid by"
-    BOOK ||--o{ REVIEW : has
+    BOOK ||--o{ REVIEW : "reviewed in"
     BOOK ||--o{ STOCK_MOVEMENT : audits
-    ORDER ||--o{ STOCK_MOVEMENT : causes
+
+    USER {
+        uuid id PK
+        string email UK
+        string passwordHash
+        enum role "CUSTOMER|ADMIN"
+        string name
+    }
+    ADDRESS {
+        uuid id PK
+        uuid userId FK
+        string recipient
+        string line1
+        string city
+        string postalCode
+        string country
+        bool isDefault
+    }
+    REFRESH_TOKEN {
+        uuid id PK
+        uuid userId FK
+        string tokenHash UK
+        datetime expiresAt
+        datetime revokedAt
+    }
+    PUBLISHER {
+        uuid id PK
+        string name UK
+    }
+    AUTHOR {
+        uuid id PK
+        string name
+        datetime deletedAt
+    }
+    CATEGORY {
+        uuid id PK
+        string name
+        string slug UK
+        uuid parentId FK
+        datetime deletedAt
+    }
+    BOOK {
+        uuid id PK
+        string isbn UK
+        string title
+        int priceCents
+        string currency
+        date publishedAt
+        int stock
+        decimal ratingAvg
+        int ratingCount
+        uuid publisherId FK
+        datetime deletedAt
+    }
+    CART {
+        uuid id PK
+        uuid userId UK
+    }
+    CART_ITEM {
+        uuid id PK
+        uuid cartId FK
+        uuid bookId FK
+        int quantity
+    }
+    ORDER {
+        uuid id PK
+        uuid userId FK
+        enum status
+        int subtotalCents
+        int taxCents
+        int shippingCents
+        int totalCents
+        json shippingAddress "snapshot"
+    }
+    ORDER_ITEM {
+        uuid id PK
+        uuid orderId FK
+        uuid bookId FK
+        string titleSnapshot
+        string isbnSnapshot
+        int unitPriceCents
+        int quantity
+    }
+    PAYMENT {
+        uuid id PK
+        uuid orderId FK
+        string idempotencyKey UK
+        string providerRef UK
+        enum status "PENDING|SUCCEEDED|FAILED|REFUNDED"
+        int amountCents
+    }
+    REVIEW {
+        uuid id PK
+        uuid userId FK
+        uuid bookId FK
+        int rating
+        string comment
+    }
+    STOCK_MOVEMENT {
+        uuid id PK
+        uuid bookId FK
+        uuid orderId
+        int delta
+        enum reason "CHECKOUT|CANCEL|ADMIN_ADJUST"
+    }
 ```
 
-The full column-level ERD is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#5-data-model-erd).
-
-### Order lifecycle
-
-```mermaid
-stateDiagram-v2
-    [*] --> PENDING
-    PENDING --> PAID: payment succeeded (webhook)
-    PENDING --> CANCELLED: customer/admin (stock restored)
-    PAID --> SHIPPED: admin
-    PAID --> CANCELLED: admin (stock restored, refund)
-    PAID --> REFUNDED: admin
-    SHIPPED --> DELIVERED: admin
-    SHIPPED --> REFUNDED: admin
-    DELIVERED --> REFUNDED: admin
-```
+A `ProcessedWebhookEvent` table (not shown) records handled webhook event ids. The authoritative schema is [`prisma/schema.prisma`](prisma/schema.prisma), and the migrations also add CHECK constraints and the search indexes.
 
 ## API overview
 
-Base path `/api/v1` (except `/health`). Errors always look like `{ "error": { "code", "message", "details" } }`. Lists return `{ "data": [...], "meta": { "page", "limit", "total", "totalPages" } }`.
-**P** = public, **U** = signed-in user, **A** = admin.
+Base path `/api/v1`; `/health` is outside the prefix. Full request and response schemas are in Swagger at `/api/docs`. Access: **P** public, **U** authenticated user, **A** admin. Authenticate with `Authorization: Bearer <accessToken>`.
 
 | Area | Endpoints | Access |
 |---|---|---|
-| Auth | `POST /auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout` | P (logout: U) |
-| Profile | `GET/PATCH /me`, `GET/POST /me/addresses`, `PATCH/DELETE /me/addresses/:id` | U |
-| Catalog | `GET /books` (`q`, `categoryId`, `categorySlug`, `authorId`, `minPrice`, `maxPrice`, `inStock`, `sort`, `order`, `page`, `limit`), `GET /books/:id`, `GET /authors[/:id]`, `GET /categories[/:id]` | P |
-| Cart | `GET/DELETE /cart`, `POST /cart/items`, `PATCH/DELETE /cart/items/:bookId` | U |
-| Orders | `POST /orders` (checkout), `GET /orders`, `GET /orders/:id`, `POST /orders/:id/cancel` | U |
-| Payments | `POST /orders/:id/pay` (`Idempotency-Key` header), `POST /payments/webhook` | U / signed |
-| Reviews | `GET /books/:id/reviews` (P), `POST /books/:id/reviews`, `PATCH/DELETE /reviews/:id` | U (A may delete) |
-| Admin | `/admin/books`, `/admin/authors`, `/admin/categories`, `/admin/publishers` (POST/PATCH/DELETE), `PATCH /admin/books/:id/stock`, `GET /admin/orders[/:id]`, `POST /admin/orders/:id/transition` | A |
+| Auth | `POST /auth/register`, `/auth/login`, `/auth/refresh` | P |
+| | `POST /auth/logout` | U |
+| Profile | `GET`, `PATCH /users/me` | U |
+| Addresses | `GET`, `POST /users/me/addresses`; `PATCH`, `DELETE /users/me/addresses/:id` | U |
+| Catalog | `GET /books`, `/books/:id`, `/authors`, `/authors/:id`, `/categories`, `/categories/:id` | P |
+| Reviews | `GET /books/:bookId/reviews` | P |
+| | `POST /books/:bookId/reviews` (verified purchasers); `PATCH`, `DELETE /reviews/:id` | U |
+| Cart | `GET`, `DELETE /cart`; `POST /cart/items`; `PATCH`, `DELETE /cart/items/:bookId` | U |
+| Orders | `POST /orders` (checkout, body `{ addressId }`), `GET /orders`, `GET /orders/:id`, `POST /orders/:id/cancel` | U |
+| Payments | `POST /orders/:id/pay` (`Idempotency-Key` header) | U |
+| | `POST /payments/webhook` (HMAC signature) | P (signed) |
+| Admin catalog | `POST`, `PATCH`, `DELETE /admin/books`, `/admin/authors`, `/admin/categories` (`/:id` for update and delete) | A |
+| Admin inventory | `GET /admin/inventory`, `PATCH /admin/inventory/:bookId` (`{ delta }` or `{ set }`) | A |
+| Admin orders | `GET /admin/orders`, `GET /admin/orders/:id`, `PATCH /admin/orders/:id/status` | A |
 | Ops | `GET /health` | P |
 
-Rules worth knowing: prices are integer cents; totals are always computed server-side from current prices; reviewing requires a `DELIVERED` order containing the book (one review per user per book); deleting catalog items is a soft delete.
+`GET /books` query parameters: `q` (full-text on title, author, ISBN), `categoryId`, `authorId`, `minPrice`, `maxPrice` (cents), `inStock`, `sort` (`price`, `publishedAt`, `rating`), `order` (`asc`, `desc`), `page`, `limit` (max 100). Lists return `{ items, meta: { page, limit, total, totalPages } }`.
 
-## Example: full purchase flow
+### Example: the customer flow
 
 ```bash
 API=http://localhost:3000/api/v1
 
-# 1. register (or log in) and capture the access token
-TOKEN=$(curl -s $API/auth/register -H 'Content-Type: application/json' \
-  -d '{"email":"me@example.com","password":"a-long-password-123","firstName":"Ada","lastName":"Lovelace"}' | jq -r .accessToken)
-AUTH="Authorization: Bearer $TOKEN"
+curl -X POST $API/auth/register -H 'Content-Type: application/json' \
+  -d '{"email":"me@example.com","password":"Sup3r-secret-pw","name":"Me"}'
+TOKEN=$(curl -s -X POST $API/auth/login -H 'Content-Type: application/json' \
+  -d '{"email":"me@example.com","password":"Sup3r-secret-pw"}' | jq -r .accessToken)
 
-# 2. search, add to cart, add an address
-BOOK=$(curl -s "$API/books?q=dune" | jq -r '.data[0].id')
-curl -s $API/cart/items -H "$AUTH" -H 'Content-Type: application/json' -d "{\"bookId\":\"$BOOK\",\"quantity\":1}"
-ADDR=$(curl -s $API/me/addresses -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"line1":"1 Main St","city":"Springfield","postalCode":"12345","country":"US"}' | jq -r .id)
+curl "$API/books?q=dune&inStock=true"                        # search, copy a book id
+ADDR=$(curl -s -X POST $API/users/me/addresses -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"recipient":"Me","line1":"1 Road","city":"Town","postalCode":"99999","country":"US"}' | jq -r .id)
+curl -X POST $API/cart/items -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"bookId":"<book id>","quantity":1}'
+ORDER=$(curl -s -X POST $API/orders -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"addressId\":\"$ADDR\"}" | jq -r .id)
+REF=$(curl -s -X POST $API/orders/$ORDER/pay -H "Authorization: Bearer $TOKEN" \
+  -H 'Idempotency-Key: my-unique-key-0001' | jq -r .providerRef)
 
-# 3. checkout, then pay (mock_async: stays PENDING until the webhook confirms)
-ORDER=$(curl -s $API/orders -H "$AUTH" -H 'Content-Type: application/json' -d "{\"addressId\":\"$ADDR\"}" | jq -r .id)
-PAY=$(curl -s $API/orders/$ORDER/pay -H "$AUTH" -H 'Idempotency-Key: demo-order-1' -H 'Content-Type: application/json' -d '{}')
-REF=$(echo "$PAY" | jq -r '.payment.providerRef')   # see the response for the exact shape
+# Simulate the provider callback (sign the raw body with PAYMENT_WEBHOOK_SECRET)
+BODY="{\"eventId\":\"evt-0001\",\"type\":\"payment.succeeded\",\"providerRef\":\"$REF\"}"
+SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$PAYMENT_WEBHOOK_SECRET" | awk '{print $NF}')"
+curl -X POST $API/payments/webhook -H 'Content-Type: application/json' -H "X-Webhook-Signature: $SIG" -d "$BODY"
+
+curl $API/orders/$ORDER -H "Authorization: Bearer $TOKEN"    # status is now PAID
 ```
 
-### Signing the payment webhook
+## Out of scope
 
-The header is `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`, keyed with `PAYMENT_WEBHOOK_SECRET`. Events older than `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` (300) are rejected. Event types: `payment.succeeded`, `payment.failed`.
-
-```bash
-SECRET=dev-only-webhook-secret    # the value of PAYMENT_WEBHOOK_SECRET
-BODY="{\"type\":\"payment.succeeded\",\"data\":{\"providerRef\":\"$REF\"}}"
-T=$(date +%s)
-SIG=$(printf '%s' "$T.$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.* //')
-curl -s $API/payments/webhook -H 'Content-Type: application/json' -H "X-Signature: t=$T,v1=$SIG" -d "$BODY"
-curl -s $API/orders/$ORDER -H "$AUTH" | jq .status      # "PAID"
-```
-
-To skip the webhook while experimenting, pay with `{"paymentMethod":"mock_success"}`; `mock_decline` simulates a declined card.
-
-## Project layout
-
-```
-prisma/        schema, migrations (hand-written SQL for tsvector/trigram/CHECK/partial indexes), seed
-src/           one folder per module: *.module.ts, *.controller.ts, *.service.ts, dto/, *.spec.ts
-test/          integration suites (*.int-spec.ts), helpers, Jest config
-docs/          architecture and security notes
-```
-
-> **Migrations:** the initial migration is hand-edited (generated `tsvector` column, `pg_trgm` indexes, CHECK constraints, a partial unique index on payments). `prisma migrate diff` will report these as drift. That is expected: apply changes with `prisma migrate deploy`, and do not let `migrate dev` "fix" them.
+A real payment gateway, email notifications, password reset, coupons and discounts, multi-currency conversion, an unpaid-order expiry job, wishlists, image upload, and a frontend.

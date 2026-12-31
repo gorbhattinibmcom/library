@@ -1,9 +1,10 @@
+import { ConfigService } from '@nestjs/config';
+import { EnvVars } from '../../config/env.validation';
+
 export interface PricingConfig {
-  /** e.g. 0.08 for 8% */
   taxRate: number;
   shippingFlatCents: number;
-  /** Subtotal at or above which shipping is free. */
-  freeShippingThresholdCents: number;
+  freeShippingOverCents: number;
 }
 
 export interface Totals {
@@ -13,20 +14,29 @@ export interface Totals {
   totalCents: number;
 }
 
-/** All amounts are integer minor units (cents); tax is rounded half-up on the subtotal. */
-export function computeTotals(subtotalCents: number, cfg: PricingConfig): Totals {
-  if (!Number.isInteger(subtotalCents) || subtotalCents < 0) {
-    throw new RangeError('subtotalCents must be a non-negative integer');
-  }
+export const lineTotal = (unitPriceCents: number, quantity: number) => unitPriceCents * quantity;
+
+/**
+ * Tax is a flat rate on the subtotal, rounded to the nearest cent. Shipping is a flat fee,
+ * waived at or above the free-shipping threshold, and zero for an empty basket.
+ * All amounts are integer cents.
+ */
+export function calculateTotals(subtotalCents: number, cfg: PricingConfig): Totals {
   const taxCents = Math.round(subtotalCents * cfg.taxRate);
   const shippingCents =
-    subtotalCents === 0 || subtotalCents >= cfg.freeShippingThresholdCents
-      ? 0
-      : cfg.shippingFlatCents;
+    subtotalCents === 0 || subtotalCents >= cfg.freeShippingOverCents ? 0 : cfg.shippingFlatCents;
   return {
     subtotalCents,
     taxCents,
     shippingCents,
     totalCents: subtotalCents + taxCents + shippingCents,
+  };
+}
+
+export function pricingConfigFrom(config: ConfigService<EnvVars, true>): PricingConfig {
+  return {
+    taxRate: config.get('TAX_RATE', { infer: true }),
+    shippingFlatCents: config.get('SHIPPING_FLAT_CENTS', { infer: true }),
+    freeShippingOverCents: config.get('FREE_SHIPPING_OVER_CENTS', { infer: true }),
   };
 }

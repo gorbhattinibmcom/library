@@ -1,9 +1,9 @@
 node_modules
 dist
 coverage
-.env
 .git
-.github
+.env
+*.pptx
+*.png
 docs
 test
-*.md

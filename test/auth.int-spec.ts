@@ -1,200 +1,178 @@
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
-import { PrismaService } from '../src/common/prisma/prisma.service';
-import { createTestApp, resetDb } from './helpers/app';
-import { bearer, registerUser } from './helpers/auth';
+import { createTestApp } from './helpers/app';
+import { bearer, registerUser, uniqueEmail } from './helpers/auth';
 
-describe('Auth & users (integration)', () => {
+describe('auth and users', () => {
   let app: INestApplication;
-  let prisma: PrismaService;
   const api = () => request(app.getHttpServer());
 
   beforeAll(async () => {
     app = await createTestApp();
-    prisma = app.get(PrismaService);
   });
-  beforeEach(() => resetDb(prisma));
-  afterAll(async () => {
-    await app.close();
-  });
+  afterAll(() => app.close());
 
-  describe('register / login', () => {
-    it('registers a customer and never exposes the password hash', async () => {
+  describe('registration and login', () => {
+    it('registers, returns tokens and never leaks the password hash', async () => {
       const res = await api()
         .post('/api/v1/auth/register')
-        .send({
-          email: 'New@Example.com',
-          password: 'password-12345',
-          firstName: 'N',
-          lastName: 'U',
-        })
+        .send({ email: uniqueEmail(), password: 'Sup3r-secret-pw', name: 'Ada' })
         .expect(201);
-      expect(res.body.user).toEqual(
-        expect.objectContaining({ email: 'new@example.com', role: 'CUSTOMER' }),
-      );
-      expect(JSON.stringify(res.body)).not.toMatch(/passwordHash|argon2/);
-      expect(res.body.accessToken).toBeDefined();
-      expect(res.body.refreshToken).toBeDefined();
+      expect(res.body).toMatchObject({ tokenType: 'Bearer', user: { role: 'CUSTOMER' } });
+      expect(res.body.user).not.toHaveProperty('passwordHash');
     });
 
-    it('rejects duplicate emails with 409 EMAIL_TAKEN', async () => {
-      await registerUser(app, 'dup@example.com');
+    it('rejects a duplicate email (case-insensitive) with 409', async () => {
+      const u = await registerUser(app);
       const res = await api()
         .post('/api/v1/auth/register')
-        .send({
-          email: 'dup@example.com',
-          password: 'password-12345',
-          firstName: 'N',
-          lastName: 'U',
-        })
+        .send({ email: u.email.toUpperCase(), password: 'Sup3r-secret-pw', name: 'Dup' })
         .expect(409);
       expect(res.body.error.code).toBe('EMAIL_TAKEN');
     });
 
-    it('returns VALIDATION_ERROR details for bad input', async () => {
+    it('validates input with the standard error envelope', async () => {
       const res = await api()
         .post('/api/v1/auth/register')
-        .send({ email: 'not-an-email', password: 'short', firstName: '', lastName: 'U' })
+        .send({ email: 'nope', password: 'short', name: '', role: 'ADMIN' })
         .expect(400);
-      expect(res.body.error.code).toBe('VALIDATION_ERROR');
-      const fields = res.body.error.details.map((d: any) => d.field);
-      expect(fields).toEqual(expect.arrayContaining(['email', 'password', 'firstName']));
+      expect(res.body.error.code).toBe('VALIDATION_FAILED');
+      expect(Array.isArray(res.body.error.details)).toBe(true);
     });
 
-    it('does not allow self-assigning the ADMIN role', async () => {
+    it('cannot self-assign the admin role', async () => {
       const res = await api()
         .post('/api/v1/auth/register')
-        .send({
-          email: 'x@example.com',
-          password: 'password-12345',
-          firstName: 'N',
-          lastName: 'U',
-          role: 'ADMIN',
-        })
-        .expect(400);
-      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+        .send({ email: uniqueEmail(), password: 'Sup3r-secret-pw', name: 'X', role: 'ADMIN' });
+      expect(res.status).toBe(400);
     });
 
-    it('logs in with valid credentials and rejects invalid ones', async () => {
-      await registerUser(app, 'login@example.com');
+    it('logs in with correct credentials and rejects wrong ones', async () => {
+      const u = await registerUser(app);
       await api()
         .post('/api/v1/auth/login')
-        .send({ email: 'LOGIN@example.com', password: 'password-12345' })
+        .send({ email: u.email, password: u.password })
         .expect(200);
       const bad = await api()
         .post('/api/v1/auth/login')
-        .send({ email: 'login@example.com', password: 'wrong-password' })
+        .send({ email: u.email, password: 'wrong-password' })
         .expect(401);
-      expect(bad.body.error.code).toBe('INVALID_CREDENTIALS');
-      await api()
-        .post('/api/v1/auth/login')
-        .send({ email: 'nobody@example.com', password: 'password-12345' })
-        .expect(401);
+      expect(bad.body.error.code).toBe('UNAUTHORIZED');
     });
   });
 
-  describe('authentication', () => {
-    it('requires a valid bearer token on protected routes', async () => {
-      await api().get('/api/v1/me').expect(401);
-      await api().get('/api/v1/me').set('Authorization', 'Bearer garbage').expect(401);
-      const s = await registerUser(app);
-      const res = await api().get('/api/v1/me').set(bearer(s)).expect(200);
-      expect(res.body.email).toBe(s.email);
+  describe('tokens', () => {
+    it('protects routes by default', async () => {
+      await api().get('/api/v1/users/me').expect(401);
+      await api().get('/api/v1/users/me').set('Authorization', 'Bearer garbage').expect(401);
+    });
+
+    it('returns the profile for a valid access token', async () => {
+      const u = await registerUser(app);
+      const res = await api().get('/api/v1/users/me').set(bearer(u)).expect(200);
+      expect(res.body.email).toBe(u.email);
     });
 
     it('rotates refresh tokens and detects reuse', async () => {
-      const s = await registerUser(app);
-      const r1 = await api()
+      const u = await registerUser(app);
+      const first = await api()
         .post('/api/v1/auth/refresh')
-        .send({ refreshToken: s.refreshToken })
+        .send({ refreshToken: u.refreshToken })
         .expect(200);
-      expect(r1.body.refreshToken).not.toBe(s.refreshToken);
+      expect(first.body.refreshToken).not.toBe(u.refreshToken);
 
-      // old token reused -> rejected and whole family revoked
-      const reuse = await api()
-        .post('/api/v1/auth/refresh')
-        .send({ refreshToken: s.refreshToken })
-        .expect(401);
-      expect(reuse.body.error.code).toBe('REFRESH_TOKEN_REUSED');
+      // replaying the old token is treated as theft: the rotated token dies too
+      await api().post('/api/v1/auth/refresh').send({ refreshToken: u.refreshToken }).expect(401);
       await api()
         .post('/api/v1/auth/refresh')
-        .send({ refreshToken: r1.body.refreshToken })
+        .send({ refreshToken: first.body.refreshToken })
         .expect(401);
     });
 
     it('logout revokes the refresh token', async () => {
-      const s = await registerUser(app);
+      const u = await registerUser(app);
       await api()
         .post('/api/v1/auth/logout')
-        .set(bearer(s))
-        .send({ refreshToken: s.refreshToken })
+        .set(bearer(u))
+        .send({ refreshToken: u.refreshToken })
         .expect(204);
-      await api().post('/api/v1/auth/refresh').send({ refreshToken: s.refreshToken }).expect(401);
+      await api().post('/api/v1/auth/refresh').send({ refreshToken: u.refreshToken }).expect(401);
     });
   });
 
-  describe('profile & addresses', () => {
-    const addr = { line1: '1 Main St', city: 'Springfield', postalCode: '12345', country: 'us' };
+  describe('profile and addresses', () => {
+    const address = {
+      recipient: 'Ada Reader',
+      line1: '1 Library Lane',
+      city: 'Springfield',
+      postalCode: '12345',
+      country: 'us',
+    };
 
-    it('updates the profile', async () => {
-      const s = await registerUser(app);
+    it('updates the profile name', async () => {
+      const u = await registerUser(app);
       const res = await api()
-        .patch('/api/v1/me')
-        .set(bearer(s))
-        .send({ firstName: 'Renamed' })
+        .patch('/api/v1/users/me')
+        .set(bearer(u))
+        .send({ name: 'New Name' })
         .expect(200);
-      expect(res.body.firstName).toBe('Renamed');
+      expect(res.body.name).toBe('New Name');
     });
 
     it('manages multiple addresses with a single default', async () => {
-      const s = await registerUser(app);
+      const u = await registerUser(app);
       const a1 = await api()
-        .post('/api/v1/me/addresses')
-        .set(bearer(s))
-        .send({ ...addr, isDefault: true })
+        .post('/api/v1/users/me/addresses')
+        .set(bearer(u))
+        .send(address)
         .expect(201);
-      expect(a1.body.country).toBe('US');
-      const a2 = await api()
-        .post('/api/v1/me/addresses')
-        .set(bearer(s))
-        .send({ ...addr, line1: '2 Side St', isDefault: true })
-        .expect(201);
+      expect(a1.body).toMatchObject({ isDefault: true, country: 'US' });
 
-      const list = await api().get('/api/v1/me/addresses').set(bearer(s)).expect(200);
+      const a2 = await api()
+        .post('/api/v1/users/me/addresses')
+        .set(bearer(u))
+        .send({ ...address, line1: '2 Other St', isDefault: true })
+        .expect(201);
+      expect(a2.body.isDefault).toBe(true);
+
+      const list = await api().get('/api/v1/users/me/addresses').set(bearer(u)).expect(200);
       expect(list.body).toHaveLength(2);
-      expect(list.body.filter((a: any) => a.isDefault).map((a: any) => a.id)).toEqual([a2.body.id]);
+      expect(list.body.filter((a: any) => a.isDefault)).toHaveLength(1);
 
       await api()
-        .patch(`/api/v1/me/addresses/${a1.body.id}`)
-        .set(bearer(s))
-        .send({ isDefault: true })
+        .patch(`/api/v1/users/me/addresses/${a1.body.id}`)
+        .set(bearer(u))
+        .send({ city: 'Shelbyville', isDefault: true })
         .expect(200);
-      const after = await api().get('/api/v1/me/addresses').set(bearer(s)).expect(200);
-      expect(after.body.filter((a: any) => a.isDefault).map((a: any) => a.id)).toEqual([
-        a1.body.id,
-      ]);
+      const after = await api().get('/api/v1/users/me/addresses').set(bearer(u)).expect(200);
+      expect(after.body.find((a: any) => a.isDefault).id).toBe(a1.body.id);
 
-      await api().delete(`/api/v1/me/addresses/${a2.body.id}`).set(bearer(s)).expect(204);
+      await api().delete(`/api/v1/users/me/addresses/${a2.body.id}`).set(bearer(u)).expect(204);
+      await api().delete(`/api/v1/users/me/addresses/${a2.body.id}`).set(bearer(u)).expect(404);
     });
 
-    it("cannot read or modify another user's address", async () => {
+    it("hides other users' addresses", async () => {
       const owner = await registerUser(app);
       const other = await registerUser(app);
-      const a = await api().post('/api/v1/me/addresses').set(bearer(owner)).send(addr).expect(201);
+      const a = await api()
+        .post('/api/v1/users/me/addresses')
+        .set(bearer(owner))
+        .send(address)
+        .expect(201);
       await api()
-        .patch(`/api/v1/me/addresses/${a.body.id}`)
+        .patch(`/api/v1/users/me/addresses/${a.body.id}`)
         .set(bearer(other))
         .send({ city: 'X' })
         .expect(404);
-      await api().delete(`/api/v1/me/addresses/${a.body.id}`).set(bearer(other)).expect(404);
+      await api().delete(`/api/v1/users/me/addresses/${a.body.id}`).set(bearer(other)).expect(404);
     });
 
-    it('validates the country code', async () => {
-      const s = await registerUser(app);
+    it('rejects an invalid country code', async () => {
+      const u = await registerUser(app);
       await api()
-        .post('/api/v1/me/addresses')
-        .set(bearer(s))
-        .send({ ...addr, country: 'Narnia' })
+        .post('/api/v1/users/me/addresses')
+        .set(bearer(u))
+        .send({ ...address, country: 'USA' })
         .expect(400);
     });
   });

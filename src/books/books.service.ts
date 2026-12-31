@@ -1,254 +1,190 @@
 import { Injectable } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { Prisma, StockReason } from '@prisma/client';
-import { Page, toPage } from '../common/dto/pagination.dto';
+import { Prisma } from '@prisma/client';
+import { skipTake, toPage } from '../common/dto/pagination.dto';
 import { badRequest, notFound } from '../common/errors/app.exception';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { InventoryService } from '../inventory/inventory.service';
-import { BOOK_INCLUDE, BookView, toBookView } from './book.view';
-import {
-  AdjustStockDto,
-  BookSort,
-  CreateBookDto,
-  ListBooksQueryDto,
-  UpdateBookDto,
-} from './dto/books.dto';
+import { bookInclude, toBookView } from './book.view';
+import { CreateBookDto, UpdateBookDto } from './dto/book-write.dto';
+import { ListBooksQueryDto } from './dto/books.dto';
 
-/** Upper bound on candidate rows pulled from the full-text query before filtering/paging. */
-const SEARCH_CANDIDATE_LIMIT = 1000;
+const MAX_SEARCH_TOKENS = 8;
+const MAX_SEARCH_MATCHES = 1000;
+
+/** Splits user text into safe lowercase word tokens; hyphens inside digit runs (ISBNs) are dropped first. */
+export function tokenizeSearch(q: string): string[] {
+  const cleaned = q.replace(/(?<=\d)-(?=\d)/g, '');
+  return (cleaned.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, MAX_SEARCH_TOKENS);
+}
 
 @Injectable()
 export class BooksService {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly inventory: InventoryService,
-    private readonly config: ConfigService,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
-  // ---------- public read ----------
+  async list(query: ListBooksQueryDto) {
+    const where: Prisma.BookWhereInput = { deletedAt: null };
 
-  async list(query: ListBooksQueryDto): Promise<Page<BookView>> {
-    const where = this.buildWhere(query);
-    const { page, limit } = query;
-
-    if (!query.q) {
-      const [total, rows] = await this.prisma.$transaction([
-        this.prisma.book.count({ where }),
-        this.prisma.book.findMany({
-          where,
-          orderBy: this.buildOrderBy(query),
-          skip: query.skip,
-          take: limit,
-          include: BOOK_INCLUDE,
-        }),
-      ]);
-      return toPage(rows.map(toBookView), total, page, limit);
+    if (query.q) {
+      const ids = await this.searchIds(query.q);
+      where.id = { in: ids };
     }
-
-    // Search: rank candidates with SQL, apply the structured filters with Prisma, then page.
-    const ranked = await this.searchCandidates(query.q);
-    if (ranked.length === 0) return toPage([], 0, page, limit);
-    const score = new Map(ranked.map((r) => [r.id, r.score]));
-
-    const matches = await this.prisma.book.findMany({
-      where: { AND: [where, { id: { in: ranked.map((r) => r.id) } }] },
-      select: { id: true },
-      orderBy: query.sort ? this.buildOrderBy(query) : undefined,
-    });
-    const ids = matches.map((m) => m.id);
-    if (!query.sort) {
-      ids.sort((a, b) => score.get(b)! - score.get(a)! || a.localeCompare(b));
+    if (query.categoryId) {
+      where.categories = { some: { categoryId: query.categoryId, category: { deletedAt: null } } };
     }
-    const pageIds = ids.slice(query.skip, query.skip + limit);
-    const rows = await this.prisma.book.findMany({
-      where: { id: { in: pageIds } },
-      include: BOOK_INCLUDE,
-    });
-    const byId = new Map(rows.map((r) => [r.id, r]));
-    const data = pageIds.map((id) => toBookView(byId.get(id)!));
-    return toPage(data, ids.length, page, limit);
+    if (query.authorId) {
+      where.authors = { some: { authorId: query.authorId, author: { deletedAt: null } } };
+    }
+    if (query.minPrice !== undefined || query.maxPrice !== undefined) {
+      where.priceCents = { gte: query.minPrice, lte: query.maxPrice };
+    }
+    if (query.inStock) where.stock = { gt: 0 };
+
+    const [total, rows] = await this.prisma.$transaction([
+      this.prisma.book.count({ where }),
+      this.prisma.book.findMany({
+        where,
+        include: bookInclude,
+        orderBy: this.orderBy(query),
+        ...skipTake(query),
+      }),
+    ]);
+    return toPage(rows.map(toBookView), total, query.page, query.limit);
   }
 
-  async get(id: string): Promise<BookView> {
+  async get(id: string) {
     const book = await this.prisma.book.findFirst({
       where: { id, deletedAt: null },
-      include: BOOK_INCLUDE,
+      include: bookInclude,
     });
     if (!book) throw notFound('Book');
     return toBookView(book);
   }
 
-  // ---------- admin write ----------
-
-  async create(dto: CreateBookDto): Promise<BookView> {
-    await this.assertRefs(dto.publisherId, dto.authorIds, dto.categoryIds);
+  async create(dto: CreateBookDto) {
     const id = await this.prisma.$transaction(async (tx) => {
+      await this.assertReferences(tx, dto);
       const book = await tx.book.create({
         data: {
           isbn: dto.isbn,
           title: dto.title,
           description: dto.description,
           priceCents: dto.priceCents,
-          currency: dto.currency ?? this.config.get<string>('STORE_CURRENCY', 'USD'),
+          currency: dto.currency,
           coverUrl: dto.coverUrl,
           publishedAt: dto.publishedAt ? new Date(dto.publishedAt) : undefined,
           language: dto.language,
           pageCount: dto.pageCount,
-          stock: 0,
-          publisherId: dto.publisherId,
-          authors: { create: dto.authorIds.map((authorId, position) => ({ authorId, position })) },
+          stock: dto.stock,
+          publisherId: await this.publisherId(tx, dto.publisherName),
+          authors: { create: (dto.authorIds ?? []).map((authorId) => ({ authorId })) },
           categories: { create: (dto.categoryIds ?? []).map((categoryId) => ({ categoryId })) },
         },
       });
-      if (dto.stock) await this.inventory.adjust(tx, book.id, dto.stock, StockReason.ADMIN_ADJUST);
       return book.id;
     });
     return this.get(id);
   }
 
-  async update(id: string, dto: UpdateBookDto): Promise<BookView> {
-    await this.getEntity(id);
-    await this.assertRefs(dto.publisherId, dto.authorIds, dto.categoryIds);
-    const { authorIds, categoryIds, publishedAt, ...scalars } = dto;
+  async update(id: string, dto: UpdateBookDto) {
     await this.prisma.$transaction(async (tx) => {
-      if (authorIds) {
-        await tx.bookAuthor.deleteMany({ where: { bookId: id } });
-        await tx.bookAuthor.createMany({
-          data: authorIds.map((authorId, position) => ({ bookId: id, authorId, position })),
-        });
-      }
-      if (categoryIds) {
-        await tx.bookCategory.deleteMany({ where: { bookId: id } });
-        await tx.bookCategory.createMany({
-          data: categoryIds.map((categoryId) => ({ bookId: id, categoryId })),
-        });
-      }
+      const existing = await tx.book.findFirst({ where: { id, deletedAt: null } });
+      if (!existing) throw notFound('Book');
+      await this.assertReferences(tx, dto);
       await tx.book.update({
         where: { id },
         data: {
-          ...scalars,
-          ...(publishedAt !== undefined && { publishedAt: new Date(publishedAt) }),
+          isbn: dto.isbn,
+          title: dto.title,
+          description: dto.description,
+          priceCents: dto.priceCents,
+          currency: dto.currency,
+          coverUrl: dto.coverUrl,
+          publishedAt: dto.publishedAt ? new Date(dto.publishedAt) : undefined,
+          language: dto.language,
+          pageCount: dto.pageCount,
+          publisherId: await this.publisherId(tx, dto.publisherName),
         },
       });
+      // Relations are replaced only when the client sends them.
+      if (dto.authorIds) {
+        await tx.bookAuthor.deleteMany({ where: { bookId: id } });
+        await tx.bookAuthor.createMany({
+          data: dto.authorIds.map((authorId) => ({ bookId: id, authorId })),
+        });
+      }
+      if (dto.categoryIds) {
+        await tx.bookCategory.deleteMany({ where: { bookId: id } });
+        await tx.bookCategory.createMany({
+          data: dto.categoryIds.map((categoryId) => ({ bookId: id, categoryId })),
+        });
+      }
     });
     return this.get(id);
   }
 
-  async remove(id: string): Promise<void> {
-    await this.getEntity(id);
-    await this.prisma.book.update({ where: { id }, data: { deletedAt: new Date() } });
+  /** Soft delete: the row stays for order history, but it disappears from the catalog. */
+  async remove(id: string) {
+    const { count } = await this.prisma.book.updateMany({
+      where: { id, deletedAt: null },
+      data: { deletedAt: new Date() },
+    });
+    if (count === 0) throw notFound('Book');
   }
 
-  async adjustStock(id: string, dto: AdjustStockDto): Promise<{ id: string; stock: number }> {
-    await this.getEntity(id);
-    const stock = await this.prisma.$transaction((tx) =>
-      this.inventory.adjust(tx, id, dto.delta, StockReason.ADMIN_ADJUST),
-    );
-    return { id, stock };
+  private async publisherId(tx: Prisma.TransactionClient, name?: string) {
+    if (!name) return undefined;
+    const publisher = await tx.publisher.upsert({ where: { name }, create: { name }, update: {} });
+    return publisher.id;
   }
 
-  // ---------- internals ----------
-
-  private async getEntity(id: string) {
-    const book = await this.prisma.book.findFirst({ where: { id, deletedAt: null } });
-    if (!book) throw notFound('Book');
-    return book;
-  }
-
-  private async assertRefs(publisherId?: string, authorIds?: string[], categoryIds?: string[]) {
-    const missing: Record<string, string[]> = {};
-    if (publisherId) {
-      const n = await this.prisma.publisher.count({ where: { id: publisherId, deletedAt: null } });
-      if (n === 0) missing.publisherId = [publisherId];
-    }
-    if (authorIds?.length) {
-      const found = await this.prisma.author.findMany({
-        where: { id: { in: authorIds }, deletedAt: null },
-        select: { id: true },
-      });
-      const ok = new Set(found.map((a) => a.id));
-      const bad = authorIds.filter((a) => !ok.has(a));
-      if (bad.length) missing.authorIds = bad;
-    }
-    if (categoryIds?.length) {
-      const found = await this.prisma.category.findMany({
-        where: { id: { in: categoryIds }, deletedAt: null },
-        select: { id: true },
-      });
-      const ok = new Set(found.map((c) => c.id));
-      const bad = categoryIds.filter((c) => !ok.has(c));
-      if (bad.length) missing.categoryIds = bad;
-    }
-    if (Object.keys(missing).length) {
-      throw badRequest('INVALID_REFERENCE', 'Referenced records do not exist', missing);
+  /** Authors and categories must exist and not be soft-deleted. */
+  private async assertReferences(
+    tx: Prisma.TransactionClient,
+    dto: { authorIds?: string[]; categoryIds?: string[] },
+  ) {
+    if (dto.authorIds) dto.authorIds = [...new Set(dto.authorIds)];
+    if (dto.categoryIds) dto.categoryIds = [...new Set(dto.categoryIds)];
+    const [authors, categories] = await Promise.all([
+      tx.author.count({ where: { id: { in: dto.authorIds ?? [] }, deletedAt: null } }),
+      tx.category.count({ where: { id: { in: dto.categoryIds ?? [] }, deletedAt: null } }),
+    ]);
+    if (authors !== (dto.authorIds?.length ?? 0) || categories !== (dto.categoryIds?.length ?? 0)) {
+      throw badRequest('UNKNOWN_REFERENCE', 'One or more authors or categories do not exist');
     }
   }
 
-  private buildWhere(q: ListBooksQueryDto): Prisma.BookWhereInput {
-    const and: Prisma.BookWhereInput[] = [{ deletedAt: null }];
-    if (q.categoryId) and.push({ categories: { some: { categoryId: q.categoryId } } });
-    if (q.categorySlug) {
-      and.push({ categories: { some: { category: { slug: q.categorySlug, deletedAt: null } } } });
-    }
-    if (q.authorId) and.push({ authors: { some: { authorId: q.authorId } } });
-    if (q.minPrice !== undefined || q.maxPrice !== undefined) {
-      and.push({ priceCents: { gte: q.minPrice, lte: q.maxPrice } });
-    }
-    if (q.inStock === true) and.push({ stock: { gt: 0 } });
-    if (q.inStock === false) and.push({ stock: 0 });
-    return { AND: and };
-  }
-
-  private buildOrderBy(q: ListBooksQueryDto): Prisma.BookOrderByWithRelationInput[] {
-    const order = q.order;
-    switch (q.sort) {
-      case BookSort.PRICE:
-        return [{ priceCents: order }, { id: 'asc' }];
-      case BookSort.RATING:
-        return [{ ratingAvg: order }, { ratingCount: order }, { id: 'asc' }];
-      case BookSort.PUBLISHED_AT:
-        return [{ publishedAt: { sort: order, nulls: 'last' } }, { id: 'asc' }];
-      default:
-        return [{ publishedAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }];
-    }
+  private orderBy(query: ListBooksQueryDto): Prisma.BookOrderByWithRelationInput[] {
+    const dir = query.order;
+    const primary: Prisma.BookOrderByWithRelationInput[] =
+      query.sort === 'price'
+        ? [{ priceCents: dir }]
+        : query.sort === 'rating'
+          ? [{ ratingAvg: dir }, { ratingCount: dir }]
+          : [{ publishedAt: { sort: dir, nulls: 'last' } }];
+    return [...primary, { id: 'asc' }]; // id keeps pagination stable across ties
   }
 
   /**
-   * Candidate ids ranked by relevance. Matches on: full-text (title/description), substring or
-   * fuzzy (trigram) title, exact ISBN, and author name. Everything user-supplied is a bound parameter.
+   * Every token must match title/ISBN or an author name (prefix match, GIN-indexed).
+   * Values are bound as parameters; only fixed SQL fragments are concatenated.
    */
-  private async searchCandidates(q: string): Promise<{ id: string; score: number }[]> {
-    const like = q.replace(/[\\%_]/g, '\\$&');
-    const isbn = q.replace(/[-\s]/g, '').toUpperCase();
-    return this.prisma.$queryRaw<{ id: string; score: number }[]>(Prisma.sql`
-      WITH query AS (SELECT websearch_to_tsquery('english', ${q}::text) AS tsq),
-      matches AS (
-        SELECT b."id" FROM "books" b, query
-        WHERE b."deletedAt" IS NULL AND (
-          b."searchVector" @@ query.tsq
-          OR b."title" ILIKE '%' || ${like}::text || '%'
-          OR ${q}::text <% b."title"
-          OR b."isbn" = ${isbn}::text
+  private async searchIds(q: string): Promise<string[]> {
+    const tokens = tokenizeSearch(q);
+    if (tokens.length === 0) return [];
+    const perToken = tokens.map((t) => {
+      const tsq = `${t}:*`;
+      return Prisma.sql`(
+        to_tsvector('simple', b."title" || ' ' || b."isbn") @@ to_tsquery('simple', ${tsq})
+        OR EXISTS (
+          SELECT 1 FROM "BookAuthor" ba JOIN "Author" a ON a."id" = ba."authorId"
+          WHERE ba."bookId" = b."id" AND a."deletedAt" IS NULL
+            AND to_tsvector('simple', a."name") @@ to_tsquery('simple', ${tsq})
         )
-        UNION
-        SELECT ba."bookId" FROM "authors" a
-        JOIN "book_authors" ba ON ba."authorId" = a."id"
-        JOIN "books" b ON b."id" = ba."bookId"
-        WHERE a."deletedAt" IS NULL AND b."deletedAt" IS NULL
-          AND a."name" ILIKE '%' || ${like}::text || '%'
-      )
-      SELECT b."id",
-        (
-          ts_rank(b."searchVector", query.tsq) * 2
-          + word_similarity(${q}::text, b."title")
-          + CASE WHEN b."isbn" = ${isbn}::text THEN 10 ELSE 0 END
-          + CASE WHEN EXISTS (
-              SELECT 1 FROM "book_authors" ba JOIN "authors" a ON a."id" = ba."authorId"
-              WHERE ba."bookId" = b."id" AND a."name" ILIKE '%' || ${like}::text || '%'
-            ) THEN 0.5 ELSE 0 END
-        )::float8 AS score
-      FROM matches m JOIN "books" b ON b."id" = m."id", query
-      ORDER BY score DESC, b."id"
-      LIMIT ${SEARCH_CANDIDATE_LIMIT}`);
+      )`;
+    });
+    const rows = await this.prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT b."id" FROM "Book" b
+      WHERE b."deletedAt" IS NULL AND ${Prisma.join(perToken, ' AND ')}
+      LIMIT ${MAX_SEARCH_MATCHES}`);
+    return rows.map((r) => r.id);
   }
 }

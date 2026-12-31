@@ -2,27 +2,25 @@ import {
   Body,
   Controller,
   Delete,
-  Get,
   HttpCode,
-  HttpStatus,
   Param,
   ParseUUIDPipe,
   Patch,
   Post,
+  Get,
+  Query,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
-import { CreateAuthorDto, UpdateAuthorDto } from '../authors/dto/authors.dto';
 import { AuthorsService } from '../authors/authors.service';
+import { CreateAuthorDto, UpdateAuthorDto } from '../authors/dto/authors.dto';
 import { Roles } from '../auth/decorators/roles.decorator';
-import { AdjustStockDto, CreateBookDto, UpdateBookDto } from '../books/dto/books.dto';
 import { BooksService } from '../books/books.service';
+import { CreateBookDto, UpdateBookDto } from '../books/dto/book-write.dto';
 import { CategoriesService } from '../categories/categories.service';
 import { CreateCategoryDto, UpdateCategoryDto } from '../categories/dto/categories.dto';
-import { CreatePublisherDto, UpdatePublisherDto } from '../publishers/dto/publishers.dto';
-import { PublishersService } from '../publishers/publishers.service';
-
-const uuid = () => Param('id', ParseUUIDPipe);
+import { AdjustStockDto, ListInventoryQueryDto } from '../inventory/dto/inventory.dto';
+import { InventoryService } from '../inventory/inventory.service';
 
 @ApiTags('admin')
 @ApiBearerAuth()
@@ -32,24 +30,22 @@ export class AdminBooksController {
   constructor(private readonly books: BooksService) {}
 
   @Post()
+  @ApiOperation({ summary: 'Create a book' })
   create(@Body() dto: CreateBookDto) {
     return this.books.create(dto);
   }
 
   @Patch(':id')
-  update(@uuid() id: string, @Body() dto: UpdateBookDto) {
+  @ApiOperation({ summary: 'Update a book (stock is changed via /admin/inventory)' })
+  update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateBookDto) {
     return this.books.update(id, dto);
   }
 
+  @HttpCode(204)
   @Delete(':id')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  remove(@uuid() id: string) {
+  @ApiOperation({ summary: 'Soft-delete a book' })
+  remove(@Param('id', ParseUUIDPipe) id: string) {
     return this.books.remove(id);
-  }
-
-  @Patch(':id/stock')
-  adjustStock(@uuid() id: string, @Body() dto: AdjustStockDto) {
-    return this.books.adjustStock(id, dto);
   }
 }
 
@@ -61,18 +57,21 @@ export class AdminAuthorsController {
   constructor(private readonly authors: AuthorsService) {}
 
   @Post()
+  @ApiOperation({ summary: 'Create an author' })
   create(@Body() dto: CreateAuthorDto) {
     return this.authors.create(dto);
   }
 
   @Patch(':id')
-  update(@uuid() id: string, @Body() dto: UpdateAuthorDto) {
+  @ApiOperation({ summary: 'Update an author' })
+  update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateAuthorDto) {
     return this.authors.update(id, dto);
   }
 
+  @HttpCode(204)
   @Delete(':id')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  remove(@uuid() id: string) {
+  @ApiOperation({ summary: 'Soft-delete an author' })
+  remove(@Param('id', ParseUUIDPipe) id: string) {
     return this.authors.remove(id);
   }
 }
@@ -85,18 +84,21 @@ export class AdminCategoriesController {
   constructor(private readonly categories: CategoriesService) {}
 
   @Post()
+  @ApiOperation({ summary: 'Create a category' })
   create(@Body() dto: CreateCategoryDto) {
     return this.categories.create(dto);
   }
 
   @Patch(':id')
-  update(@uuid() id: string, @Body() dto: UpdateCategoryDto) {
+  @ApiOperation({ summary: 'Update a category' })
+  update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateCategoryDto) {
     return this.categories.update(id, dto);
   }
 
+  @HttpCode(204)
   @Delete(':id')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  remove(@uuid() id: string) {
+  @ApiOperation({ summary: 'Soft-delete a category' })
+  remove(@Param('id', ParseUUIDPipe) id: string) {
     return this.categories.remove(id);
   }
 }
@@ -104,28 +106,19 @@ export class AdminCategoriesController {
 @ApiTags('admin')
 @ApiBearerAuth()
 @Roles(Role.ADMIN)
-@Controller('admin/publishers')
-export class AdminPublishersController {
-  constructor(private readonly publishers: PublishersService) {}
+@Controller('admin/inventory')
+export class AdminInventoryController {
+  constructor(private readonly inventory: InventoryService) {}
 
   @Get()
-  list() {
-    return this.publishers.list();
+  @ApiOperation({ summary: 'Stock levels, lowest first (filter with maxStock for low stock)' })
+  list(@Query() query: ListInventoryQueryDto) {
+    return this.inventory.list(query);
   }
 
-  @Post()
-  create(@Body() dto: CreatePublisherDto) {
-    return this.publishers.create(dto);
-  }
-
-  @Patch(':id')
-  update(@uuid() id: string, @Body() dto: UpdatePublisherDto) {
-    return this.publishers.update(id, dto);
-  }
-
-  @Delete(':id')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  remove(@uuid() id: string) {
-    return this.publishers.remove(id);
+  @Patch(':bookId')
+  @ApiOperation({ summary: 'Adjust stock: send exactly one of "set" or "delta"' })
+  adjust(@Param('bookId', ParseUUIDPipe) bookId: string, @Body() dto: AdjustStockDto) {
+    return this.inventory.adjust(bookId, dto);
   }
 }

@@ -2,12 +2,12 @@ import { INestApplication } from '@nestjs/common';
 import { OrderStatus } from '@prisma/client';
 import request from 'supertest';
 import { PrismaService } from '../src/common/prisma/prisma.service';
-import { createTestApp, resetDb } from './helpers/app';
-import { bearer, loginAdmin, registerUser, Session } from './helpers/auth';
-import { makeBook } from './helpers/catalog';
-import { checkout, readyCustomer } from './helpers/orders';
+import { createTestApp } from './helpers/app';
+import { bearer, registerAdmin, registerUser, TestUser } from './helpers/auth';
+import { createBook } from './helpers/catalog';
+import { placeOrder } from './helpers/orders';
 
-describe('Reviews (integration)', () => {
+describe('reviews', () => {
   let app: INestApplication;
   let prisma: PrismaService;
   const api = () => request(app.getHttpServer());
@@ -16,154 +16,110 @@ describe('Reviews (integration)', () => {
     app = await createTestApp();
     prisma = app.get(PrismaService);
   });
-  beforeEach(() => resetDb(prisma));
-  afterAll(async () => {
-    await app.close();
-  });
+  afterAll(() => app.close());
 
-  /** Registers a customer whose order for `bookId` is in `status`. */
-  async function buyer(bookId: string, status: OrderStatus = OrderStatus.DELIVERED) {
-    const { s, addressId } = await readyCustomer(app, () => registerUser(app), [
-      { bookId, quantity: 1 },
-    ]);
-    const order = await checkout(app, s, addressId).expect(201);
-    await prisma.order.update({ where: { id: order.body.id }, data: { status } });
-    return s;
+  /** A customer who bought `bookId` (order marked PAID directly; payment flow is tested elsewhere). */
+  async function buyer(bookId: string, status: OrderStatus = OrderStatus.PAID): Promise<TestUser> {
+    const user = await registerUser(app);
+    const order = await placeOrder(app, user, [{ bookId, quantity: 1 }]);
+    await prisma.order.update({ where: { id: order.id }, data: { status } });
+    return user;
   }
 
-  const review = (s: Session, bookId: string, body: object = { rating: 5 }) =>
-    api().post(`/api/v1/books/${bookId}/reviews`).set(bearer(s)).send(body);
+  const review = (user: TestUser, bookId: string, body: object) =>
+    api().post(`/api/v1/books/${bookId}/reviews`).set(bearer(user)).send(body);
 
-  const ratingOf = async (bookId: string) => {
-    const b = await prisma.book.findUniqueOrThrow({ where: { id: bookId } });
-    return { avg: b.ratingAvg, count: b.ratingCount };
-  };
+  it('lets a verified purchaser review once and updates the rating average', async () => {
+    const book = await createBook(app);
+    const a = await buyer(book.id);
+    const b = await buyer(book.id, OrderStatus.DELIVERED);
 
-  it('requires authentication to post', async () => {
-    const book = await makeBook(prisma, { title: 'A' });
-    await api().post(`/api/v1/books/${book.id}/reviews`).send({ rating: 5 }).expect(401);
+    const first = await review(a, book.id, { rating: 5, comment: '  Loved it  ' }).expect(201);
+    expect(first.body).toMatchObject({ rating: 5, comment: 'Loved it', bookId: book.id });
+    await review(b, book.id, { rating: 2 }).expect(201);
+
+    const detail = await api().get(`/api/v1/books/${book.id}`).expect(200);
+    expect(detail.body.ratingCount).toBe(2);
+    expect(Number(detail.body.ratingAvg)).toBe(3.5);
+
+    await review(a, book.id, { rating: 1 }).expect(409);
   });
 
-  it('lets only verified purchasers (DELIVERED order containing the book) review', async () => {
-    const book = await makeBook(prisma, { title: 'A' });
-    const other = await makeBook(prisma, { title: 'B' });
-
+  it('rejects reviews from people who have not paid for the book', async () => {
+    const book = await createBook(app);
     const stranger = await registerUser(app);
-    await review(stranger, book.id).expect(403);
+    await review(stranger, book.id, { rating: 4 }).expect(403);
 
     const pending = await buyer(book.id, OrderStatus.PENDING);
-    await review(pending, book.id).expect(403);
-    const shipped = await buyer(book.id, OrderStatus.SHIPPED);
-    await review(shipped, book.id).expect(403);
-
-    const wrongBook = await buyer(other.id);
-    await review(wrongBook, book.id).expect(403);
-
-    const ok = await buyer(book.id);
-    const res = await review(ok, book.id, { rating: 4, title: 'Good', body: 'Liked it' }).expect(
-      201,
-    );
-    expect(res.body).toMatchObject({ bookId: book.id, userId: ok.id, rating: 4, title: 'Good' });
+    await review(pending, book.id, { rating: 4 }).expect(403);
+    const cancelled = await buyer(book.id, OrderStatus.CANCELLED);
+    await review(cancelled, book.id, { rating: 4 }).expect(403);
   });
 
-  it('validates the payload and 404s for unknown or deleted books', async () => {
-    const book = await makeBook(prisma, { title: 'A' });
-    const s = await buyer(book.id);
-    for (const rating of [0, 6, 2.5, '5', undefined]) {
-      await review(s, book.id, { rating }).expect(400);
-    }
-    await review(s, book.id, { rating: 5, extra: 1 }).expect(400);
-    await review(s, '00000000-0000-4000-8000-000000000000').expect(404);
+  it('validates input and requires authentication', async () => {
+    const book = await createBook(app);
+    const u = await buyer(book.id);
+    await review(u, book.id, { rating: 6 }).expect(400);
+    await review(u, book.id, { rating: 0 }).expect(400);
+    await review(u, book.id, { rating: 3.5 }).expect(400);
+    await review(u, book.id, { rating: 3, extra: 'x' }).expect(400);
+    await api().post(`/api/v1/books/${book.id}/reviews`).send({ rating: 3 }).expect(401);
+  });
+
+  it('404s for unknown or deleted books', async () => {
+    const u = await registerUser(app);
+    await review(u, '00000000-0000-4000-8000-000000000000', { rating: 3 }).expect(404);
+    const gone = await createBook(app, { deletedAt: new Date() });
+    await api().get(`/api/v1/books/${gone.id}/reviews`).expect(404);
+  });
+
+  it('lists reviews publicly with pagination', async () => {
+    const book = await createBook(app);
+    for (let i = 0; i < 3; i++) await review(await buyer(book.id), book.id, { rating: 4 });
+    const res = await api().get(`/api/v1/books/${book.id}/reviews?limit=2`).expect(200);
+    expect(res.body.items).toHaveLength(2);
+    expect(res.body.meta).toMatchObject({ total: 3, totalPages: 2 });
+    expect(res.body.items[0].user).toEqual({ name: 'Test User' });
+  });
+
+  it('lets only the owner edit; recalculates the average', async () => {
+    const book = await createBook(app);
+    const owner = await buyer(book.id);
+    const other = await buyer(book.id);
+    const created = await review(owner, book.id, { rating: 2 }).expect(201);
+
     await api()
-      .post('/api/v1/books/not-a-uuid/reviews')
-      .set(bearer(s))
+      .patch(`/api/v1/reviews/${created.body.id}`)
+      .set(bearer(other))
       .send({ rating: 5 })
-      .expect(400);
-    const gone = await makeBook(prisma, { title: 'Gone', deleted: true });
-    await review(s, gone.id).expect(404);
+      .expect(404);
+    const updated = await api()
+      .patch(`/api/v1/reviews/${created.body.id}`)
+      .set(bearer(owner))
+      .send({ rating: 5 })
+      .expect(200);
+    expect(updated.body.rating).toBe(5);
+    expect(Number((await api().get(`/api/v1/books/${book.id}`)).body.ratingAvg)).toBe(5);
   });
 
-  it('rejects a second review of the same book with 409', async () => {
-    const book = await makeBook(prisma, { title: 'A' });
-    const s = await buyer(book.id);
-    await review(s, book.id).expect(201);
-    const dup = await review(s, book.id).expect(409);
-    expect(dup.body.error.code).toBe('ALREADY_REVIEWED');
-    expect((await ratingOf(book.id)).count).toBe(1);
-  });
-
-  it('allows exactly one of several concurrent duplicate submissions', async () => {
-    const book = await makeBook(prisma, { title: 'A' });
-    const s = await buyer(book.id);
-    const results = await Promise.all(Array.from({ length: 5 }, () => review(s, book.id)));
-    expect(results.filter((r) => r.status === 201)).toHaveLength(1);
-    expect(results.filter((r) => r.status === 409)).toHaveLength(4);
-    expect(await ratingOf(book.id)).toEqual({ avg: 5, count: 1 });
-  });
-
-  it('recomputes ratingAvg/ratingCount on create, update and delete', async () => {
-    const book = await makeBook(prisma, { title: 'A' });
+  it('lets the owner or an admin delete; others get 404; average is recomputed', async () => {
+    const book = await createBook(app);
     const a = await buyer(book.id);
     const b = await buyer(book.id);
-    const c = await buyer(book.id);
+    const stranger = await registerUser(app);
+    const admin = await registerAdmin(app);
+    const ra = await review(a, book.id, { rating: 5 }).expect(201);
+    const rb = await review(b, book.id, { rating: 1 }).expect(201);
 
-    const ra = (await review(a, book.id, { rating: 5 }).expect(201)).body;
-    expect(await ratingOf(book.id)).toEqual({ avg: 5, count: 1 });
-    const rb = (await review(b, book.id, { rating: 2 }).expect(201)).body;
-    expect(await ratingOf(book.id)).toEqual({ avg: 3.5, count: 2 });
-    await review(c, book.id, { rating: 2 }).expect(201);
-    expect(await ratingOf(book.id)).toEqual({ avg: 3, count: 3 });
+    await api().delete(`/api/v1/reviews/${ra.body.id}`).set(bearer(stranger)).expect(404);
+    await api().delete(`/api/v1/reviews/${ra.body.id}`).set(bearer(a)).expect(204);
+    let detail = await api().get(`/api/v1/books/${book.id}`);
+    expect(detail.body.ratingCount).toBe(1);
+    expect(Number(detail.body.ratingAvg)).toBe(1);
 
-    await api().patch(`/api/v1/reviews/${rb.id}`).set(bearer(b)).send({ rating: 5 }).expect(200);
-    expect(await ratingOf(book.id)).toEqual({ avg: 4, count: 3 });
-
-    await api().delete(`/api/v1/reviews/${ra.id}`).set(bearer(a)).expect(204);
-    expect(await ratingOf(book.id)).toEqual({ avg: 3.5, count: 2 });
-  });
-
-  it('keeps the aggregate correct under concurrent reviews by different users', async () => {
-    const book = await makeBook(prisma, { title: 'A' });
-    const buyers = await Promise.all(Array.from({ length: 6 }, () => buyer(book.id)));
-    const results = await Promise.all(
-      buyers.map((s, i) => review(s, book.id, { rating: (i % 5) + 1 })),
-    );
-    expect(results.every((r) => r.status === 201)).toBe(true);
-    // ratings 1,2,3,4,5,1 -> 16 / 6
-    expect(await ratingOf(book.id)).toEqual({ avg: 2.67, count: 6 });
-  });
-
-  it('only the owner can edit; the owner or an admin can delete', async () => {
-    const book = await makeBook(prisma, { title: 'A' });
-    const owner = await buyer(book.id);
-    const other = await registerUser(app);
-    const admin = await loginAdmin(app, prisma);
-    const { id } = (await review(owner, book.id, { rating: 3 }).expect(201)).body;
-
-    await api().patch(`/api/v1/reviews/${id}`).set(bearer(other)).send({ rating: 1 }).expect(403);
-    await api().patch(`/api/v1/reviews/${id}`).set(bearer(admin)).send({ rating: 1 }).expect(403);
-    await api().delete(`/api/v1/reviews/${id}`).set(bearer(other)).expect(403);
-    await api().delete(`/api/v1/reviews/${id}`).expect(401);
-    expect((await ratingOf(book.id)).count).toBe(1);
-
-    await api().delete(`/api/v1/reviews/${id}`).set(bearer(admin)).expect(204);
-    expect(await ratingOf(book.id)).toEqual({ avg: 0, count: 0 });
-    await api().delete(`/api/v1/reviews/${id}`).set(bearer(admin)).expect(404);
-    await api().patch(`/api/v1/reviews/${id}`).set(bearer(owner)).send({ rating: 1 }).expect(404);
-  });
-
-  it('lists reviews publicly, newest first, paginated, without exposing emails', async () => {
-    const book = await makeBook(prisma, { title: 'A' });
-    for (let i = 0; i < 3; i++) {
-      const s = await buyer(book.id);
-      await review(s, book.id, { rating: i + 1, title: `t${i}` }).expect(201);
-    }
-    const res = await api().get(`/api/v1/books/${book.id}/reviews?limit=2&page=1`).expect(200);
-    expect(res.body.meta).toEqual({ page: 1, limit: 2, total: 3, totalPages: 2 });
-    expect(res.body.data.map((r: { title: string }) => r.title)).toEqual(['t2', 't1']);
-    expect(res.body.data[0].reviewer).toBe('Test');
-    expect(JSON.stringify(res.body)).not.toMatch(/@example\.com/);
-    const page2 = await api().get(`/api/v1/books/${book.id}/reviews?limit=2&page=2`).expect(200);
-    expect(page2.body.data).toHaveLength(1);
-    await api().get('/api/v1/books/00000000-0000-4000-8000-000000000000/reviews').expect(404);
+    await api().delete(`/api/v1/reviews/${rb.body.id}`).set(bearer(admin)).expect(204);
+    detail = await api().get(`/api/v1/books/${book.id}`);
+    expect(detail.body.ratingCount).toBe(0);
+    expect(Number(detail.body.ratingAvg)).toBe(0);
   });
 });

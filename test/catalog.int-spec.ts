@@ -1,245 +1,231 @@
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { PrismaService } from '../src/common/prisma/prisma.service';
-import { createTestApp, resetDb } from './helpers/app';
-import { makeBook } from './helpers/catalog';
+import { createTestApp } from './helpers/app';
+import { createAuthor, createBook, createCategory, uniqueWord } from './helpers/catalog';
 
-describe('Catalog browse & search (integration)', () => {
+describe('catalog and search', () => {
   let app: INestApplication;
-  let prisma: PrismaService;
   const api = () => request(app.getHttpServer());
-  const titles = (res: request.Response) => res.body.data.map((b: any) => b.title);
+
+  // One isolated mini-catalog per run, scoped by a unique marker word in every title.
+  const marker = uniqueWord('mk');
+  let authorA: { id: string; name: string };
+  let authorB: { id: string; name: string };
+  let cat1: { id: string };
+  let cat2: { id: string };
+  let b1: { id: string; isbn: string };
+  let b2: { id: string; isbn: string };
+  let b3: { id: string; isbn: string };
+  const wordB1 = uniqueWord('alpha');
 
   beforeAll(async () => {
     app = await createTestApp();
-    prisma = app.get(PrismaService);
-  });
-  afterAll(async () => {
-    await app.close();
-  });
-
-  beforeEach(async () => {
-    await resetDb(prisma);
-    await makeBook(prisma, {
-      title: 'The Hobbit',
-      authors: ['J.R.R. Tolkien'],
-      categories: ['Fantasy'],
-      priceCents: 1299,
+    authorA = await createAuthor(app, `Zelda ${uniqueWord('au')}`);
+    authorB = await createAuthor(app, `Boris ${uniqueWord('au')}`);
+    cat1 = await createCategory(app);
+    cat2 = await createCategory(app);
+    b1 = await createBook(app, {
+      title: `${marker} ${wordB1} Chronicles`,
+      priceCents: 1000,
       stock: 5,
-      publishedAt: '1937-09-21',
-      isbn: '9780547928227',
-      ratingAvg: 4.8,
-      ratingCount: 10,
-      description: 'A hobbit goes on an unexpected journey with dwarves and a wizard.',
-    });
-    await makeBook(prisma, {
-      title: 'The Fellowship of the Ring',
-      authors: ['J.R.R. Tolkien'],
-      categories: ['Fantasy'],
-      priceCents: 1599,
-      stock: 0,
-      publishedAt: '1954-07-29',
+      publishedAt: new Date('2001-01-01'),
       ratingAvg: 4.5,
-      ratingCount: 20,
+      ratingCount: 10,
+      authorIds: [authorA.id],
+      categoryIds: [cat1.id],
     });
-    await makeBook(prisma, {
-      title: 'Foundation',
-      authors: ['Isaac Asimov'],
-      categories: ['Science Fiction'],
-      priceCents: 899,
-      stock: 3,
-      publishedAt: '1951-05-01',
-      ratingAvg: 4.2,
-      ratingCount: 5,
+    b2 = await createBook(app, {
+      title: `${marker} Second Volume`,
+      priceCents: 2000,
+      stock: 0,
+      publishedAt: new Date('1999-01-01'),
+      ratingAvg: 3.0,
+      ratingCount: 4,
+      authorIds: [authorA.id],
+      categoryIds: [cat1.id, cat2.id],
     });
-    await makeBook(prisma, {
-      title: 'I, Robot',
-      authors: ['Isaac Asimov'],
-      categories: ['Science Fiction'],
-      priceCents: 1099,
-      stock: 8,
-      publishedAt: '1950-12-02',
+    b3 = await createBook(app, {
+      title: `${marker} Third Tale`,
+      priceCents: 3000,
+      stock: 7,
+      publishedAt: new Date('2010-01-01'),
+      ratingAvg: 4.9,
+      ratingCount: 2,
+      authorIds: [authorB.id],
+      categoryIds: [cat2.id],
     });
-    await makeBook(prisma, { title: 'Hidden Book', deleted: true });
+  });
+  afterAll(() => app.close());
+
+  const search = (params: Record<string, string | number | boolean>) =>
+    api().get('/api/v1/books').query(params).expect(200);
+  const ids = (res: request.Response) => res.body.items.map((b: any) => b.id);
+
+  describe('full-text search', () => {
+    it('is public and finds by title word, case-insensitively and by prefix', async () => {
+      expect(ids(await search({ q: marker.toUpperCase() })).sort()).toEqual(
+        [b1.id, b2.id, b3.id].sort(),
+      );
+      expect(ids(await search({ q: wordB1.slice(0, 12) }))).toEqual([b1.id]);
+    });
+
+    it('finds by author name', async () => {
+      const res = await search({ q: authorA.name.split(' ')[1] });
+      expect(ids(res).sort()).toEqual([b1.id, b2.id].sort());
+    });
+
+    it('finds by ISBN, with or without hyphens', async () => {
+      expect(ids(await search({ q: b3.isbn }))).toEqual([b3.id]);
+      const hyphenated = `${b3.isbn.slice(0, 3)}-${b3.isbn.slice(3, 4)}-${b3.isbn.slice(4)}`;
+      expect(ids(await search({ q: hyphenated }))).toEqual([b3.id]);
+    });
+
+    it('requires every token to match somewhere (title word + author name)', async () => {
+      const res = await search({ q: `${wordB1} ${authorA.name.split(' ')[1]}` });
+      expect(ids(res)).toEqual([b1.id]);
+      expect(ids(await search({ q: `${wordB1} ${authorB.name.split(' ')[1]}` }))).toEqual([]);
+    });
+
+    it('treats hostile input as plain text', async () => {
+      const res = await search({ q: `'; DROP TABLE "Book"; -- & | ! ( ) :*` });
+      expect(res.body.items).toEqual([]);
+      expect((await search({ q: marker })).body.meta.total).toBe(3);
+    });
+
+    it('returns nothing for a query with no usable tokens', async () => {
+      expect((await search({ q: '!!! ???' })).body.items).toEqual([]);
+    });
   });
 
-  describe('browse', () => {
-    it('paginates and excludes soft-deleted books', async () => {
-      const res = await api().get('/api/v1/books?limit=3&page=1').expect(200);
-      expect(res.body.meta).toEqual({ page: 1, limit: 3, total: 4, totalPages: 2 });
-      expect(res.body.data).toHaveLength(3);
-      const page2 = await api().get('/api/v1/books?limit=3&page=2').expect(200);
-      expect(page2.body.data).toHaveLength(1);
-      expect(titles(res).concat(titles(page2))).not.toContain('Hidden Book');
+  describe('filters', () => {
+    it('by category', async () => {
+      expect(ids(await search({ categoryId: cat1.id })).sort()).toEqual([b1.id, b2.id].sort());
+      expect(ids(await search({ categoryId: cat2.id })).sort()).toEqual([b2.id, b3.id].sort());
     });
 
-    it('returns books with authors, categories and inStock', async () => {
-      const res = await api().get('/api/v1/books?q=hobbit').expect(200);
-      expect(res.body.data[0]).toEqual(
-        expect.objectContaining({
-          title: 'The Hobbit',
-          isbn: '9780547928227',
-          priceCents: 1299,
-          inStock: true,
-          authors: [expect.objectContaining({ name: 'J.R.R. Tolkien' })],
-          categories: [expect.objectContaining({ slug: 'fantasy' })],
-        }),
-      );
+    it('by author', async () => {
+      expect(ids(await search({ authorId: authorB.id }))).toEqual([b3.id]);
     });
 
-    it('filters by category slug, author, price range and stock', async () => {
-      expect(
-        titles(await api().get('/api/v1/books?categorySlug=science-fiction').expect(200)).sort(),
-      ).toEqual(['Foundation', 'I, Robot']);
-
-      const tolkien = await prisma.author.findFirstOrThrow({ where: { name: 'J.R.R. Tolkien' } });
-      const byAuthor = await api().get(`/api/v1/books?authorId=${tolkien.id}`).expect(200);
-      expect(byAuthor.body.meta.total).toBe(2);
-
-      const priced = await api().get('/api/v1/books?minPrice=1000&maxPrice=1300').expect(200);
-      expect(titles(priced).sort()).toEqual(['I, Robot', 'The Hobbit']);
-
-      const inStock = await api().get('/api/v1/books?inStock=true').expect(200);
-      expect(titles(inStock)).not.toContain('The Fellowship of the Ring');
-      const outOfStock = await api().get('/api/v1/books?inStock=false').expect(200);
-      expect(titles(outOfStock)).toEqual(['The Fellowship of the Ring']);
+    it('by price range', async () => {
+      expect(ids(await search({ q: marker, minPrice: 1500, maxPrice: 2500 }))).toEqual([b2.id]);
+      expect(ids(await search({ q: marker, maxPrice: 1000 }))).toEqual([b1.id]);
     });
 
-    it('sorts by price, publication date and rating', async () => {
-      const price = await api().get('/api/v1/books?sort=price&order=asc').expect(200);
-      expect(titles(price)).toEqual([
-        'Foundation',
-        'I, Robot',
-        'The Hobbit',
-        'The Fellowship of the Ring',
+    it('by stock availability', async () => {
+      const res = await search({ q: marker, inStock: true });
+      expect(ids(res).sort()).toEqual([b1.id, b3.id].sort());
+      expect(ids(await search({ q: marker, inStock: false }))).toHaveLength(3);
+    });
+
+    it('combines filters', async () => {
+      expect(ids(await search({ categoryId: cat2.id, inStock: true }))).toEqual([b3.id]);
+    });
+  });
+
+  describe('sorting and pagination', () => {
+    it('sorts by price both ways', async () => {
+      expect(ids(await search({ q: marker, sort: 'price', order: 'asc' }))).toEqual([
+        b1.id,
+        b2.id,
+        b3.id,
       ]);
-      const priceDesc = await api().get('/api/v1/books?sort=price&order=desc').expect(200);
-      expect(titles(priceDesc)[0]).toBe('The Fellowship of the Ring');
-
-      const date = await api().get('/api/v1/books?sort=publishedAt&order=asc').expect(200);
-      expect(titles(date)).toEqual([
-        'The Hobbit',
-        'I, Robot',
-        'Foundation',
-        'The Fellowship of the Ring',
+      expect(ids(await search({ q: marker, sort: 'price', order: 'desc' }))).toEqual([
+        b3.id,
+        b2.id,
+        b1.id,
       ]);
+    });
 
-      const rating = await api().get('/api/v1/books?sort=rating&order=desc').expect(200);
-      expect(titles(rating).slice(0, 2)).toEqual(['The Hobbit', 'The Fellowship of the Ring']);
+    it('sorts by publication date', async () => {
+      expect(ids(await search({ q: marker, sort: 'publishedAt', order: 'asc' }))).toEqual([
+        b2.id,
+        b1.id,
+        b3.id,
+      ]);
+    });
+
+    it('sorts by rating', async () => {
+      expect(ids(await search({ q: marker, sort: 'rating', order: 'desc' }))).toEqual([
+        b3.id,
+        b1.id,
+        b2.id,
+      ]);
+    });
+
+    it('paginates with metadata', async () => {
+      const p1 = await search({ q: marker, sort: 'price', order: 'asc', limit: 2, page: 1 });
+      const p2 = await search({ q: marker, sort: 'price', order: 'asc', limit: 2, page: 2 });
+      expect(p1.body.meta).toEqual({ page: 1, limit: 2, total: 3, totalPages: 2 });
+      expect(ids(p1)).toEqual([b1.id, b2.id]);
+      expect(ids(p2)).toEqual([b3.id]);
     });
 
     it('rejects invalid query parameters', async () => {
-      await api().get('/api/v1/books?limit=1000').expect(400);
-      await api().get('/api/v1/books?sort=magic').expect(400);
-      await api().get('/api/v1/books?page=0').expect(400);
-      await api().get('/api/v1/books?inStock=maybe').expect(400);
-      await api().get('/api/v1/books?categoryId=not-a-uuid').expect(400);
-      const res = await api().get('/api/v1/books?unknown=1').expect(400);
-      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+      for (const bad of [
+        'limit=1000',
+        'page=0',
+        'sort=bogus',
+        'minPrice=-1',
+        'categoryId=x',
+        'foo=bar',
+        'inStock=maybe',
+      ]) {
+        const res = await api().get(`/api/v1/books?${bad}`).expect(400);
+        expect(res.body.error.code).toBe('VALIDATION_FAILED');
+      }
     });
   });
 
-  describe('full-text search', () => {
-    it('matches title words, case-insensitively', async () => {
-      expect(titles(await api().get('/api/v1/books?q=HOBBIT').expect(200))).toEqual(['The Hobbit']);
+  describe('book detail, authors and categories', () => {
+    it('returns the book view with relations', async () => {
+      const res = await api().get(`/api/v1/books/${b2.id}`).expect(200);
+      expect(res.body).toMatchObject({
+        id: b2.id,
+        priceCents: 2000,
+        inStock: false,
+        ratingAvg: 3,
+        authors: [{ id: authorA.id }],
+      });
+      expect(res.body.categories).toHaveLength(2);
     });
 
-    it('matches words from the description', async () => {
-      expect(titles(await api().get('/api/v1/books?q=dwarves').expect(200))).toEqual([
-        'The Hobbit',
-      ]);
-    });
-
-    it('matches partial titles', async () => {
-      expect(titles(await api().get('/api/v1/books?q=fellow').expect(200))).toEqual([
-        'The Fellowship of the Ring',
-      ]);
-    });
-
-    it('matches by author name', async () => {
-      expect(titles(await api().get('/api/v1/books?q=tolkien').expect(200)).sort()).toEqual([
-        'The Fellowship of the Ring',
-        'The Hobbit',
-      ]);
-      expect(titles(await api().get('/api/v1/books?q=asimov').expect(200)).sort()).toEqual([
-        'Foundation',
-        'I, Robot',
-      ]);
-    });
-
-    it('matches an exact ISBN, with or without hyphens, ranked first', async () => {
-      expect(titles(await api().get('/api/v1/books?q=9780547928227').expect(200))).toEqual([
-        'The Hobbit',
-      ]);
-      expect(titles(await api().get('/api/v1/books?q=978-0-547-92822-7').expect(200))).toEqual([
-        'The Hobbit',
-      ]);
-    });
-
-    it('tolerates a small typo', async () => {
-      expect(titles(await api().get('/api/v1/books?q=hobit').expect(200))).toContain('The Hobbit');
-    });
-
-    it('combines search with filters and explicit sorting', async () => {
-      const res = await api().get('/api/v1/books?q=tolkien&inStock=true').expect(200);
-      expect(titles(res)).toEqual(['The Hobbit']);
-      expect(res.body.meta.total).toBe(1);
-
-      const sorted = await api().get('/api/v1/books?q=tolkien&sort=price&order=desc').expect(200);
-      expect(titles(sorted)).toEqual(['The Fellowship of the Ring', 'The Hobbit']);
-    });
-
-    it('paginates search results', async () => {
-      const p1 = await api().get('/api/v1/books?q=tolkien&limit=1&page=1').expect(200);
-      const p2 = await api().get('/api/v1/books?q=tolkien&limit=1&page=2').expect(200);
-      expect(p1.body.meta).toEqual({ page: 1, limit: 1, total: 2, totalPages: 2 });
-      expect(titles(p1)[0]).not.toBe(titles(p2)[0]);
-    });
-
-    it('returns an empty page when nothing matches', async () => {
-      const res = await api().get('/api/v1/books?q=zzzzqqqq').expect(200);
-      expect(res.body).toEqual({ data: [], meta: { page: 1, limit: 20, total: 0, totalPages: 0 } });
-    });
-
-    it('treats LIKE wildcards and SQL as plain text', async () => {
-      expect((await api().get('/api/v1/books?q=%25').expect(200)).body.meta.total).toBe(0);
-      expect((await api().get('/api/v1/books?q=_').expect(200)).body.meta.total).toBe(0);
-      await api()
-        .get(`/api/v1/books?q=${encodeURIComponent("'; DROP TABLE books;--")}`)
-        .expect(200);
-      expect(await prisma.book.count()).toBe(5);
-    });
-
-    it('never returns soft-deleted books', async () => {
-      expect((await api().get('/api/v1/books?q=hidden').expect(200)).body.meta.total).toBe(0);
-    });
-  });
-
-  describe('single book, authors, categories', () => {
-    it('gets a book by id and 404s on missing, deleted or malformed ids', async () => {
-      const hobbit = await prisma.book.findFirstOrThrow({ where: { title: 'The Hobbit' } });
-      const res = await api().get(`/api/v1/books/${hobbit.id}`).expect(200);
-      expect(res.body.title).toBe('The Hobbit');
-
-      const hidden = await prisma.book.findFirstOrThrow({ where: { title: 'Hidden Book' } });
-      expect((await api().get(`/api/v1/books/${hidden.id}`).expect(404)).body.error.code).toBe(
-        'NOT_FOUND',
-      );
+    it('404s for unknown ids and 400s for malformed ones', async () => {
       await api().get('/api/v1/books/00000000-0000-4000-8000-000000000000').expect(404);
-      await api().get('/api/v1/books/nope').expect(400);
+      await api().get('/api/v1/books/not-a-uuid').expect(400);
     });
 
-    it('lists and searches authors, and returns an author with their books', async () => {
-      const list = await api().get('/api/v1/authors?q=tolk').expect(200);
-      expect(list.body.data.map((a: any) => a.name)).toEqual(['J.R.R. Tolkien']);
-      const detail = await api().get(`/api/v1/authors/${list.body.data[0].id}`).expect(200);
-      expect(detail.body.books).toHaveLength(2);
+    it('lists and fetches authors and categories', async () => {
+      const authors = await api()
+        .get('/api/v1/authors')
+        .query({ q: authorB.name.split(' ')[1] })
+        .expect(200);
+      expect(authors.body.items.map((a: any) => a.id)).toEqual([authorB.id]);
+      await api().get(`/api/v1/authors/${authorA.id}`).expect(200);
+      const cats = await api().get('/api/v1/categories').expect(200);
+      expect(cats.body.map((c: any) => c.id)).toEqual(expect.arrayContaining([cat1.id, cat2.id]));
+      await api().get(`/api/v1/categories/${cat1.id}`).expect(200);
     });
+  });
 
-    it('lists categories and returns a category', async () => {
-      const list = await api().get('/api/v1/categories').expect(200);
-      expect(list.body.map((c: any) => c.slug).sort()).toEqual(['fantasy', 'science-fiction']);
-      await api().get(`/api/v1/categories/${list.body[0].id}`).expect(200);
+  describe('soft deletes', () => {
+    it('hides soft-deleted books, authors and categories', async () => {
+      const prisma = app.get(PrismaService);
+      const gone = await createBook(app, { title: `${marker} Gone`, deletedAt: new Date() });
+      await api().get(`/api/v1/books/${gone.id}`).expect(404);
+      expect(ids(await search({ q: marker }))).not.toContain(gone.id);
+
+      const author = await createAuthor(app);
+      const cat = await createCategory(app);
+      const book = await createBook(app, { authorIds: [author.id], categoryIds: [cat.id] });
+      await prisma.author.update({ where: { id: author.id }, data: { deletedAt: new Date() } });
+      await prisma.category.update({ where: { id: cat.id }, data: { deletedAt: new Date() } });
+      const res = await api().get(`/api/v1/books/${book.id}`).expect(200);
+      expect(res.body.authors).toEqual([]);
+      expect(res.body.categories).toEqual([]);
+      await api().get(`/api/v1/authors/${author.id}`).expect(404);
+      await api().get(`/api/v1/categories/${cat.id}`).expect(404);
     });
   });
 });

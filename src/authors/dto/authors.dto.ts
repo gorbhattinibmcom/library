@@ -3,18 +3,11 @@ import { Transform } from 'class-transformer';
 import { IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 
-export class ListAuthorsQueryDto extends PaginationQueryDto {
-  @ApiPropertyOptional({ description: 'Case-insensitive name search' })
-  @IsOptional()
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(100)
-  q?: string;
-}
+const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 
 export class CreateAuthorDto {
   @ApiProperty()
+  @Transform(trim)
   @IsString()
   @IsNotEmpty()
   @MaxLength(200)
@@ -28,3 +21,11 @@ export class CreateAuthorDto {
 }
 
 export class UpdateAuthorDto extends PartialType(CreateAuthorDto) {}
+
+export class ListAuthorsQueryDto extends PaginationQueryDto {
+  @ApiPropertyOptional({ description: 'Case-insensitive name contains' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  q?: string;
+}

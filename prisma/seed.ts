@@ -1,257 +1,661 @@
-import { PrismaClient, Role, StockReason } from '@prisma/client';
+import { PrismaClient, Role } from '@prisma/client';
 import * as argon2 from 'argon2';
+import { randomBytes } from 'crypto';
+import { isbn13CheckDigit } from '../src/common/util/isbn';
 
 const prisma = new PrismaClient();
 
-// [title, authors (;-separated), category, year, pages, publisher]
-type Row = [string, string, string, number, number, string];
+// [title, authors, categories, publisher, year, pages, priceCents, description]
+type Row = [string, string[], string[], string, number, number, number, string];
+
 const BOOKS: Row[] = [
-  ['Pride and Prejudice', 'Jane Austen', 'Classics', 1813, 432, 'Penguin Classics'],
-  ['Emma', 'Jane Austen', 'Classics', 1815, 474, 'Penguin Classics'],
-  ['Jane Eyre', 'Charlotte Brontë', 'Classics', 1847, 532, 'Penguin Classics'],
-  ['Wuthering Heights', 'Emily Brontë', 'Classics', 1847, 416, 'Penguin Classics'],
-  ['Great Expectations', 'Charles Dickens', 'Classics', 1861, 544, 'Penguin Classics'],
-  ['Oliver Twist', 'Charles Dickens', 'Classics', 1838, 608, 'Penguin Classics'],
-  ['Moby-Dick', 'Herman Melville', 'Classics', 1851, 720, 'Penguin Classics'],
-  ['The Great Gatsby', 'F. Scott Fitzgerald', 'Classics', 1925, 180, 'Scribner'],
-  ['To Kill a Mockingbird', 'Harper Lee', 'Fiction', 1960, 336, 'Harper Perennial'],
-  ['1984', 'George Orwell', 'Science Fiction', 1949, 328, 'Penguin Books'],
-  ['Animal Farm', 'George Orwell', 'Classics', 1945, 112, 'Penguin Books'],
-  ['Brave New World', 'Aldous Huxley', 'Science Fiction', 1932, 288, 'Harper Perennial'],
-  ['Fahrenheit 451', 'Ray Bradbury', 'Science Fiction', 1953, 256, 'Simon & Schuster'],
-  ['Dune', 'Frank Herbert', 'Science Fiction', 1965, 688, 'Ace'],
-  ['Foundation', 'Isaac Asimov', 'Science Fiction', 1951, 255, 'Bantam'],
-  ['I, Robot', 'Isaac Asimov', 'Science Fiction', 1950, 224, 'Bantam'],
-  ['Neuromancer', 'William Gibson', 'Science Fiction', 1984, 271, 'Ace'],
-  ['The Left Hand of Darkness', 'Ursula K. Le Guin', 'Science Fiction', 1969, 304, 'Ace'],
-  ['A Wizard of Earthsea', 'Ursula K. Le Guin', 'Fantasy', 1968, 183, 'Houghton Mifflin Harcourt'],
-  ['The Hobbit', 'J.R.R. Tolkien', 'Fantasy', 1937, 310, 'Houghton Mifflin Harcourt'],
+  [
+    'Pride and Prejudice',
+    ['Jane Austen'],
+    ['Classics', 'Romance'],
+    'Penguin Classics',
+    1813,
+    432,
+    899,
+    'Elizabeth Bennet navigates manners, marriage and misjudgement in Regency England.',
+  ],
+  [
+    'Emma',
+    ['Jane Austen'],
+    ['Classics', 'Romance'],
+    'Penguin Classics',
+    1815,
+    474,
+    949,
+    'A well-meaning matchmaker learns that she understands others better than herself.',
+  ],
+  [
+    '1984',
+    ['George Orwell'],
+    ['Classics', 'Science Fiction'],
+    'Secker & Warburg',
+    1949,
+    328,
+    999,
+    'A chilling portrait of a totalitarian state that watches and rewrites everything.',
+  ],
+  [
+    'Animal Farm',
+    ['George Orwell'],
+    ['Classics', 'Fiction'],
+    'Secker & Warburg',
+    1945,
+    112,
+    799,
+    'A farmyard revolution curdles into tyranny in this short political fable.',
+  ],
+  [
+    'To Kill a Mockingbird',
+    ['Harper Lee'],
+    ['Classics', 'Fiction'],
+    'J. B. Lippincott',
+    1960,
+    336,
+    1099,
+    'A lawyer defends an innocent man while his daughter learns about prejudice.',
+  ],
+  [
+    'The Great Gatsby',
+    ['F. Scott Fitzgerald'],
+    ['Classics', 'Fiction'],
+    'Scribner',
+    1925,
+    180,
+    899,
+    'Jazz Age excess and longing on Long Island, seen through Nick Carraway.',
+  ],
+  [
+    'Moby-Dick',
+    ['Herman Melville'],
+    ['Classics', 'Adventure'],
+    'Harper & Brothers',
+    1851,
+    635,
+    1299,
+    'Captain Ahab pursues the white whale in an epic of obsession.',
+  ],
+  [
+    'Jane Eyre',
+    ['Charlotte Bronte'],
+    ['Classics', 'Romance'],
+    'Smith, Elder & Co.',
+    1847,
+    507,
+    949,
+    'An orphaned governess finds love and secrets at Thornfield Hall.',
+  ],
+  [
+    'Wuthering Heights',
+    ['Emily Bronte'],
+    ['Classics', 'Romance'],
+    'Thomas Cautley Newby',
+    1847,
+    416,
+    899,
+    'A stormy tale of passion and revenge on the Yorkshire moors.',
+  ],
+  [
+    'Frankenstein',
+    ['Mary Shelley'],
+    ['Classics', 'Science Fiction', 'Horror'],
+    'Lackington',
+    1818,
+    280,
+    849,
+    'A scientist creates life and is destroyed by what he has made.',
+  ],
+  [
+    'Dracula',
+    ['Bram Stoker'],
+    ['Classics', 'Horror'],
+    'Archibald Constable',
+    1897,
+    418,
+    899,
+    'Count Dracula comes to England and a band of allies rises to stop him.',
+  ],
+  [
+    'The Hobbit',
+    ['J. R. R. Tolkien'],
+    ['Fantasy', 'Adventure'],
+    'George Allen & Unwin',
+    1937,
+    310,
+    1199,
+    'Bilbo Baggins joins a company of dwarves to reclaim a stolen mountain kingdom.',
+  ],
   [
     'The Fellowship of the Ring',
-    'J.R.R. Tolkien',
-    'Fantasy',
+    ['J. R. R. Tolkien'],
+    ['Fantasy', 'Adventure'],
+    'George Allen & Unwin',
     1954,
     423,
-    'Houghton Mifflin Harcourt',
+    1399,
+    'Frodo sets out to destroy the One Ring in the first volume of the saga.',
   ],
-  ["Harry Potter and the Philosopher's Stone", 'J.K. Rowling', 'Fantasy', 1997, 223, 'Bloomsbury'],
-  ['A Game of Thrones', 'George R.R. Martin', 'Fantasy', 1996, 694, 'Bantam'],
-  ['The Name of the Wind', 'Patrick Rothfuss', 'Fantasy', 2007, 662, 'DAW'],
-  ['The Lion, the Witch and the Wardrobe', 'C.S. Lewis', 'Fantasy', 1950, 208, 'HarperCollins'],
-  ['Gone Girl', 'Gillian Flynn', 'Mystery', 2012, 432, 'Crown'],
-  ['The Girl with the Dragon Tattoo', 'Stieg Larsson', 'Mystery', 2005, 672, 'Vintage'],
-  ['And Then There Were None', 'Agatha Christie', 'Mystery', 1939, 272, 'HarperCollins'],
-  ['Murder on the Orient Express', 'Agatha Christie', 'Mystery', 1934, 256, 'HarperCollins'],
-  ['The Hound of the Baskervilles', 'Arthur Conan Doyle', 'Mystery', 1902, 256, 'Penguin Classics'],
-  ['The Da Vinci Code', 'Dan Brown', 'Thriller', 2003, 689, 'Doubleday'],
-  ['The Silence of the Lambs', 'Thomas Harris', 'Thriller', 1988, 352, "St. Martin's Press"],
-  ['Dracula', 'Bram Stoker', 'Horror', 1897, 418, 'Penguin Classics'],
-  ['Frankenstein', 'Mary Shelley', 'Horror', 1818, 280, 'Penguin Classics'],
-  ['The Shining', 'Stephen King', 'Horror', 1977, 447, 'Doubleday'],
-  ['It', 'Stephen King', 'Horror', 1986, 1138, 'Viking'],
-  ['Sapiens', 'Yuval Noah Harari', 'History', 2011, 464, 'Harper'],
-  ['Guns, Germs, and Steel', 'Jared Diamond', 'History', 1997, 528, 'W. W. Norton'],
-  ['A Brief History of Time', 'Stephen Hawking', 'Science', 1988, 256, 'Bantam'],
-  ['The Selfish Gene', 'Richard Dawkins', 'Science', 1976, 360, 'Oxford University Press'],
-  ['Cosmos', 'Carl Sagan', 'Science', 1980, 396, 'Random House'],
-  ['On the Origin of Species', 'Charles Darwin', 'Science', 1859, 502, 'Penguin Classics'],
-  ['Educated', 'Tara Westover', 'Biography', 2018, 352, 'Random House'],
-  ['Steve Jobs', 'Walter Isaacson', 'Biography', 2011, 656, 'Simon & Schuster'],
-  ['The Diary of a Young Girl', 'Anne Frank', 'Biography', 1947, 283, 'Bantam'],
-  ['Long Walk to Freedom', 'Nelson Mandela', 'Biography', 1994, 656, 'Little, Brown'],
-  ['Clean Code', 'Robert C. Martin', 'Technology', 2008, 464, 'Prentice Hall'],
+  [
+    'The Two Towers',
+    ['J. R. R. Tolkien'],
+    ['Fantasy', 'Adventure'],
+    'George Allen & Unwin',
+    1954,
+    352,
+    1399,
+    'The Fellowship is broken and war comes to Rohan.',
+  ],
+  [
+    'The Return of the King',
+    ['J. R. R. Tolkien'],
+    ['Fantasy', 'Adventure'],
+    'George Allen & Unwin',
+    1955,
+    416,
+    1399,
+    'The final struggle for Middle-earth and the Ring.',
+  ],
+  [
+    "Harry Potter and the Philosopher's Stone",
+    ['J. K. Rowling'],
+    ['Fantasy', 'Young Adult'],
+    'Bloomsbury',
+    1997,
+    223,
+    1099,
+    'A boy discovers he is a wizard and starts at Hogwarts.',
+  ],
+  [
+    'Harry Potter and the Chamber of Secrets',
+    ['J. K. Rowling'],
+    ['Fantasy', 'Young Adult'],
+    'Bloomsbury',
+    1998,
+    251,
+    1099,
+    "A hidden chamber and a monster threaten Hogwarts in Harry's second year.",
+  ],
+  [
+    'A Game of Thrones',
+    ['George R. R. Martin'],
+    ['Fantasy'],
+    'Bantam Spectra',
+    1996,
+    694,
+    1499,
+    'Noble houses fight for the Iron Throne as winter approaches.',
+  ],
+  [
+    'The Name of the Wind',
+    ['Patrick Rothfuss'],
+    ['Fantasy'],
+    'DAW Books',
+    2007,
+    662,
+    1399,
+    'Kvothe recounts his rise from street orphan to legendary figure.',
+  ],
+  [
+    'Dune',
+    ['Frank Herbert'],
+    ['Science Fiction'],
+    'Chilton Books',
+    1965,
+    412,
+    1299,
+    'Paul Atreides inherits the desert planet Arrakis and its precious spice.',
+  ],
+  [
+    'Foundation',
+    ['Isaac Asimov'],
+    ['Science Fiction'],
+    'Gnome Press',
+    1951,
+    255,
+    999,
+    'A mathematician tries to shorten the dark age after a galactic empire falls.',
+  ],
+  [
+    'I, Robot',
+    ['Isaac Asimov'],
+    ['Science Fiction'],
+    'Gnome Press',
+    1950,
+    253,
+    949,
+    'Linked stories exploring the Three Laws of Robotics.',
+  ],
+  [
+    "The Hitchhiker's Guide to the Galaxy",
+    ['Douglas Adams'],
+    ['Science Fiction', 'Humor'],
+    'Pan Books',
+    1979,
+    224,
+    899,
+    "Arthur Dent escapes Earth's demolition and tours the galaxy with a towel.",
+  ],
+  [
+    'Neuromancer',
+    ['William Gibson'],
+    ['Science Fiction'],
+    'Ace',
+    1984,
+    271,
+    1099,
+    'A washed-up hacker is pulled into a heist that defines cyberpunk.',
+  ],
+  [
+    'Brave New World',
+    ['Aldous Huxley'],
+    ['Classics', 'Science Fiction'],
+    'Chatto & Windus',
+    1932,
+    288,
+    999,
+    'An engineered society trades freedom for comfort and stability.',
+  ],
+  [
+    'Fahrenheit 451',
+    ['Ray Bradbury'],
+    ['Classics', 'Science Fiction'],
+    'Ballantine Books',
+    1953,
+    249,
+    949,
+    'A fireman whose job is burning books begins to question his work.',
+  ],
+  [
+    'The Catcher in the Rye',
+    ['J. D. Salinger'],
+    ['Classics', 'Fiction'],
+    'Little, Brown',
+    1951,
+    277,
+    999,
+    'Holden Caulfield drifts through New York after leaving prep school.',
+  ],
+  [
+    'The Da Vinci Code',
+    ['Dan Brown'],
+    ['Thriller', 'Mystery'],
+    'Doubleday',
+    2003,
+    454,
+    1199,
+    'A symbologist chases a trail of clues across Europe.',
+  ],
+  [
+    'Gone Girl',
+    ['Gillian Flynn'],
+    ['Thriller', 'Mystery'],
+    'Crown',
+    2012,
+    432,
+    1199,
+    'A wife vanishes and her husband becomes the prime suspect.',
+  ],
+  [
+    'The Girl with the Dragon Tattoo',
+    ['Stieg Larsson'],
+    ['Thriller', 'Mystery'],
+    'Norstedts',
+    2005,
+    465,
+    1199,
+    'A journalist and a hacker investigate a decades-old disappearance.',
+  ],
+  [
+    'Murder on the Orient Express',
+    ['Agatha Christie'],
+    ['Mystery', 'Classics'],
+    'Collins Crime Club',
+    1934,
+    256,
+    899,
+    'Hercule Poirot solves a murder aboard a snowbound train.',
+  ],
+  [
+    'And Then There Were None',
+    ['Agatha Christie'],
+    ['Mystery', 'Classics'],
+    'Collins Crime Club',
+    1939,
+    272,
+    899,
+    'Ten strangers on an island are killed one by one.',
+  ],
+  [
+    'The Hound of the Baskervilles',
+    ['Arthur Conan Doyle'],
+    ['Mystery', 'Classics'],
+    'George Newnes',
+    1902,
+    256,
+    799,
+    'Sherlock Holmes investigates a spectral hound on the moors.',
+  ],
+  [
+    'The Silence of the Lambs',
+    ['Thomas Harris'],
+    ['Thriller', 'Horror'],
+    "St. Martin's Press",
+    1988,
+    367,
+    1099,
+    'An FBI trainee consults Hannibal Lecter to catch a serial killer.',
+  ],
+  [
+    'The Shining',
+    ['Stephen King'],
+    ['Horror'],
+    'Doubleday',
+    1977,
+    447,
+    1199,
+    'A winter caretaker and his family unravel in an isolated hotel.',
+  ],
+  [
+    'It',
+    ['Stephen King'],
+    ['Horror'],
+    'Viking',
+    1986,
+    1138,
+    1599,
+    'Seven friends confront a shape-shifting evil in their hometown.',
+  ],
+  [
+    'Sapiens: A Brief History of Humankind',
+    ['Yuval Noah Harari'],
+    ['History', 'Non-Fiction'],
+    'Harvill Secker',
+    2011,
+    443,
+    1799,
+    'A sweeping account of how Homo sapiens came to dominate the planet.',
+  ],
+  [
+    'Educated',
+    ['Tara Westover'],
+    ['Biography', 'Non-Fiction'],
+    'Random House',
+    2018,
+    352,
+    1699,
+    'A memoir of leaving a survivalist family and earning a PhD.',
+  ],
+  [
+    'The Diary of a Young Girl',
+    ['Anne Frank'],
+    ['Biography', 'History'],
+    'Contact Publishing',
+    1947,
+    283,
+    999,
+    "A teenager's diary written while hiding from the Nazis in Amsterdam.",
+  ],
+  [
+    'Becoming',
+    ['Michelle Obama'],
+    ['Biography', 'Non-Fiction'],
+    'Crown',
+    2018,
+    448,
+    1899,
+    'The former First Lady reflects on her life and career.',
+  ],
+  [
+    'A Brief History of Time',
+    ['Stephen Hawking'],
+    ['Science', 'Non-Fiction'],
+    'Bantam Books',
+    1988,
+    212,
+    1199,
+    'An accessible tour of cosmology from the Big Bang to black holes.',
+  ],
+  [
+    'Cosmos',
+    ['Carl Sagan'],
+    ['Science', 'Non-Fiction'],
+    'Random House',
+    1980,
+    365,
+    1399,
+    'A personal voyage through the universe and our place in it.',
+  ],
+  [
+    'The Selfish Gene',
+    ['Richard Dawkins'],
+    ['Science', 'Non-Fiction'],
+    'Oxford University Press',
+    1976,
+    360,
+    1499,
+    'Evolution explained from the point of view of genes.',
+  ],
+  [
+    'Clean Code',
+    ['Robert C. Martin'],
+    ['Technology', 'Non-Fiction'],
+    'Prentice Hall',
+    2008,
+    464,
+    3999,
+    'A handbook of agile software craftsmanship.',
+  ],
   [
     'The Pragmatic Programmer',
-    'Andrew Hunt;David Thomas',
-    'Technology',
+    ['Andrew Hunt', 'David Thomas'],
+    ['Technology', 'Non-Fiction'],
+    'Addison-Wesley',
     1999,
     352,
-    'Addison-Wesley',
+    4499,
+    'Practical advice for becoming a better, more effective programmer.',
   ],
   [
     'Design Patterns',
-    'Erich Gamma;Richard Helm;Ralph Johnson;John Vlissides',
-    'Technology',
+    ['Erich Gamma', 'Richard Helm', 'Ralph Johnson', 'John Vlissides'],
+    ['Technology', 'Non-Fiction'],
+    'Addison-Wesley',
     1994,
     395,
-    'Addison-Wesley',
+    4999,
+    'A catalogue of reusable object-oriented design solutions.',
   ],
   [
-    'Introduction to Algorithms',
-    'Thomas H. Cormen;Charles E. Leiserson;Ronald L. Rivest;Clifford Stein',
-    'Technology',
-    1990,
-    1312,
-    'MIT Press',
+    'Atomic Habits',
+    ['James Clear'],
+    ['Self-Help', 'Non-Fiction'],
+    'Avery',
+    2018,
+    320,
+    1699,
+    'Small changes that compound into remarkable results.',
   ],
-  [
-    'Designing Data-Intensive Applications',
-    'Martin Kleppmann',
-    'Technology',
-    2017,
-    616,
-    "O'Reilly Media",
-  ],
-  ['Refactoring', 'Martin Fowler', 'Technology', 1999, 448, 'Addison-Wesley'],
-  ['The Lean Startup', 'Eric Ries', 'Business', 2011, 336, 'Crown'],
   [
     'Thinking, Fast and Slow',
-    'Daniel Kahneman',
-    'Psychology',
+    ['Daniel Kahneman'],
+    ['Psychology', 'Non-Fiction'],
+    'Farrar, Straus and Giroux',
     2011,
     499,
-    'Farrar, Straus and Giroux',
-  ],
-  ['Atomic Habits', 'James Clear', 'Self-Help', 2018, 320, 'Avery'],
-  [
-    'The 7 Habits of Highly Effective People',
-    'Stephen R. Covey',
-    'Self-Help',
-    1989,
-    372,
-    'Free Press',
+    1599,
+    'How two modes of thought shape our judgements and decisions.',
   ],
   [
-    'How to Win Friends and Influence People',
-    'Dale Carnegie',
-    'Self-Help',
-    1936,
+    'The Alchemist',
+    ['Paulo Coelho'],
+    ['Fiction', 'Adventure'],
+    'HarperOne',
+    1988,
+    208,
+    1099,
+    'A shepherd travels to Egypt in search of treasure and his destiny.',
+  ],
+  [
+    'The Kite Runner',
+    ['Khaled Hosseini'],
+    ['Fiction'],
+    'Riverhead Books',
+    2003,
+    371,
+    1199,
+    'A story of friendship, betrayal and redemption in Afghanistan.',
+  ],
+  [
+    'Life of Pi',
+    ['Yann Martel'],
+    ['Fiction', 'Adventure'],
+    'Knopf Canada',
+    2001,
+    319,
+    1099,
+    'A boy survives a shipwreck sharing a lifeboat with a Bengal tiger.',
+  ],
+  [
+    'The Road',
+    ['Cormac McCarthy'],
+    ['Fiction', 'Science Fiction'],
+    'Alfred A. Knopf',
+    2006,
+    287,
+    1099,
+    'A father and son walk through a burned America.',
+  ],
+  [
+    'The Hunger Games',
+    ['Suzanne Collins'],
+    ['Young Adult', 'Science Fiction'],
+    'Scholastic Press',
+    2008,
+    374,
+    1099,
+    'Katniss Everdeen volunteers to fight in a televised death match.',
+  ],
+  [
+    'The Fault in Our Stars',
+    ['John Green'],
+    ['Young Adult', 'Romance'],
+    'Dutton Books',
+    2012,
+    313,
+    1099,
+    'Two teenagers with cancer fall in love.',
+  ],
+  [
+    'Good Omens',
+    ['Terry Pratchett', 'Neil Gaiman'],
+    ['Fantasy', 'Humor'],
+    'Gollancz',
+    1990,
     288,
-    'Simon & Schuster',
+    1199,
+    'An angel and a demon try to stop the apocalypse they have grown fond of avoiding.',
   ],
-  ['The Alchemist', 'Paulo Coelho', 'Fiction', 1988, 208, 'HarperOne'],
-  ['The Catcher in the Rye', 'J.D. Salinger', 'Fiction', 1951, 234, 'Little, Brown'],
   [
-    'One Hundred Years of Solitude',
-    'Gabriel García Márquez',
-    'Fiction',
-    1967,
-    417,
-    'Harper Perennial',
+    'American Gods',
+    ['Neil Gaiman'],
+    ['Fantasy'],
+    'William Morrow',
+    2001,
+    465,
+    1299,
+    'Old gods and new battle for the soul of America.',
   ],
-  ['The Kite Runner', 'Khaled Hosseini', 'Fiction', 2003, 371, 'Riverhead'],
-  ['Beloved', 'Toni Morrison', 'Fiction', 1987, 324, 'Knopf'],
 ];
 
-/** Builds a syntactically valid ISBN-13 (978 prefix + 9 digit body + check digit). */
-function isbn13(index: number): string {
-  const body = '978' + String(100000000 + index * 7919).slice(0, 9);
-  const sum = [...body].reduce((s, d, i) => s + Number(d) * (i % 2 === 0 ? 1 : 3), 0);
-  return body + ((10 - (sum % 10)) % 10);
-}
-
-const slugify = (s: string) =>
+const slug = (s: string) =>
   s
     .toLowerCase()
+    .replace(/&/g, 'and')
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/(^-|-$)/g, '');
+    .replace(/^-|-$/g, '');
 
-async function seedUsers() {
-  const users = [
-    {
-      email: process.env.SEED_ADMIN_EMAIL ?? 'admin@bookstore.local',
-      password: process.env.SEED_ADMIN_PASSWORD ?? 'ChangeMe!12345',
-      role: Role.ADMIN,
-      firstName: 'Store',
-      lastName: 'Admin',
-    },
-    {
-      email: process.env.SEED_CUSTOMER_EMAIL ?? 'customer@bookstore.local',
-      password: process.env.SEED_CUSTOMER_PASSWORD ?? 'Customer!12345',
-      role: Role.CUSTOMER,
-      firstName: 'Demo',
-      lastName: 'Customer',
-    },
-  ];
-  for (const u of users) {
-    const existing = await prisma.user.findUnique({ where: { email: u.email } });
-    if (existing) continue;
-    await prisma.user.create({
-      data: {
-        email: u.email,
-        passwordHash: await argon2.hash(u.password, { type: argon2.argon2id }),
-        role: u.role,
-        firstName: u.firstName,
-        lastName: u.lastName,
-      },
-    });
-  }
-}
+// ISBNs are synthetic (978-1-9xxx-xxxx-C) but format- and checksum-valid.
+const isbnFor = (i: number) => {
+  const first12 = `978190${String(i + 1).padStart(6, '0')}`;
+  return `${first12}${isbn13CheckDigit(first12)}`;
+};
 
-async function seedCatalog() {
+async function main() {
   const publishers = new Map<string, string>();
-  const authors = new Map<string, string>();
+  for (const name of new Set(BOOKS.map((b) => b[3]))) {
+    const p = await prisma.publisher.upsert({ where: { name }, update: {}, create: { name } });
+    publishers.set(name, p.id);
+  }
   const categories = new Map<string, string>();
+  for (const name of new Set(BOOKS.flatMap((b) => b[2]))) {
+    const c = await prisma.category.upsert({
+      where: { slug: slug(name) },
+      update: {},
+      create: { name, slug: slug(name) },
+    });
+    categories.set(name, c.id);
+  }
+  const authors = new Map<string, string>();
+  for (const name of new Set(BOOKS.flatMap((b) => b[1]))) {
+    const existing = await prisma.author.findFirst({ where: { name } });
+    const a = existing ?? (await prisma.author.create({ data: { name } }));
+    authors.set(name, a.id);
+  }
 
   for (const [
     i,
-    [title, authorNames, categoryName, year, pages, publisherName],
+    [title, authorNames, cats, publisher, year, pages, price, description],
   ] of BOOKS.entries()) {
-    if (!publishers.has(publisherName)) {
-      const p = await prisma.publisher.upsert({
-        where: { name: publisherName },
-        update: {},
-        create: { name: publisherName },
-      });
-      publishers.set(publisherName, p.id);
-    }
-    if (!categories.has(categoryName)) {
-      const c = await prisma.category.upsert({
-        where: { slug: slugify(categoryName) },
-        update: {},
-        create: { name: categoryName, slug: slugify(categoryName) },
-      });
-      categories.set(categoryName, c.id);
-    }
-    const authorIds: string[] = [];
-    for (const name of authorNames.split(';')) {
-      if (!authors.has(name)) {
-        const existing = await prisma.author.findFirst({ where: { name } });
-        const a = existing ?? (await prisma.author.create({ data: { name } }));
-        authors.set(name, a.id);
-      }
-      authorIds.push(authors.get(name)!);
-    }
-
-    const isbn = isbn13(i);
-    if (await prisma.book.findUnique({ where: { isbn } })) continue;
-
-    const stock = i % 13 === 0 ? 0 : 5 + ((i * 7) % 40);
-    const book = await prisma.book.create({
-      data: {
+    const isbn = isbnFor(i);
+    const data = {
+      title,
+      description,
+      priceCents: price,
+      publishedAt: new Date(Date.UTC(year, 0, 1)),
+      pageCount: pages,
+      stock: 5 + ((i * 7) % 40),
+      publisherId: publishers.get(publisher)!,
+    };
+    await prisma.book.upsert({
+      where: { isbn },
+      update: {},
+      create: {
         isbn,
-        title,
-        description: `${title} by ${authorNames.split(';').join(', ')}. A ${categoryName.toLowerCase()} title first published in ${year}.`,
-        priceCents: (7 + ((i * 3) % 20)) * 100 + 99,
-        currency: 'USD',
-        coverUrl: `https://covers.openlibrary.org/b/isbn/${isbn}-M.jpg`,
-        publishedAt: new Date(Date.UTC(year, 0, 1)),
-        language: 'en',
-        pageCount: pages,
-        stock,
-        publisherId: publishers.get(publisherName),
-        authors: { create: authorIds.map((authorId, position) => ({ authorId, position })) },
-        categories: { create: [{ categoryId: categories.get(categoryName)! }] },
+        ...data,
+        coverUrl: `https://covers.example.com/${isbn}.jpg`,
+        authors: { create: authorNames.map((n) => ({ authorId: authors.get(n)! })) },
+        categories: { create: cats.map((c) => ({ categoryId: categories.get(c)! })) },
       },
     });
-    if (stock > 0) {
-      await prisma.stockMovement.create({
-        data: { bookId: book.id, delta: stock, reason: StockReason.SEED },
-      });
+  }
+
+  const adminEmail = (process.env.SEED_ADMIN_EMAIL ?? 'admin@bookstore.local').toLowerCase();
+  const existingAdmin = await prisma.user.findUnique({ where: { email: adminEmail } });
+  if (!existingAdmin) {
+    const password = process.env.SEED_ADMIN_PASSWORD ?? randomBytes(12).toString('base64url');
+    await prisma.user.create({
+      data: {
+        email: adminEmail,
+        name: 'Store Admin',
+        role: Role.ADMIN,
+        passwordHash: await argon2.hash(password),
+      },
+    });
+    if (!process.env.SEED_ADMIN_PASSWORD) {
+      console.log(`Created admin ${adminEmail} with generated password: ${password}`);
     }
   }
-}
 
-async function main() {
-  await seedUsers();
-  await seedCatalog();
-  const [books, users] = await Promise.all([prisma.book.count(), prisma.user.count()]);
-  console.log(`Seed complete: ${books} books, ${users} users`);
+  console.log(`Seed complete: ${BOOKS.length} books.`);
 }
 
 main()
   .catch((e) => {
     console.error(e);
-    process.exit(1);
+    process.exitCode = 1;
   })
   .finally(() => prisma.$disconnect());

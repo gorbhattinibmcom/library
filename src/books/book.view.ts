@@ -1,10 +1,10 @@
 import { Prisma } from '@prisma/client';
 
-export const BOOK_INCLUDE = {
+/** Relations loaded for every book response; soft-deleted authors/categories are hidden. */
+export const bookInclude = {
   publisher: { select: { id: true, name: true } },
   authors: {
     where: { author: { deletedAt: null } },
-    orderBy: { position: 'asc' },
     select: { author: { select: { id: true, name: true } } },
   },
   categories: {
@@ -13,29 +13,26 @@ export const BOOK_INCLUDE = {
   },
 } satisfies Prisma.BookInclude;
 
-type BookWithRelations = Prisma.BookGetPayload<{ include: typeof BOOK_INCLUDE }>;
+export type BookWithRelations = Prisma.BookGetPayload<{ include: typeof bookInclude }>;
 
-/** Public representation of a book. */
-export function toBookView(b: BookWithRelations) {
+export function toBookView(book: BookWithRelations) {
   return {
-    id: b.id,
-    isbn: b.isbn,
-    title: b.title,
-    description: b.description,
-    priceCents: b.priceCents,
-    currency: b.currency,
-    coverUrl: b.coverUrl,
-    publishedAt: b.publishedAt,
-    language: b.language,
-    pageCount: b.pageCount,
-    stock: b.stock,
-    inStock: b.stock > 0,
-    ratingAvg: b.ratingAvg,
-    ratingCount: b.ratingCount,
-    publisher: b.publisher,
-    authors: b.authors.map((a) => a.author),
-    categories: b.categories.map((c) => c.category),
+    id: book.id,
+    isbn: book.isbn,
+    title: book.title,
+    description: book.description,
+    priceCents: book.priceCents,
+    currency: book.currency,
+    coverUrl: book.coverUrl,
+    publishedAt: book.publishedAt,
+    language: book.language,
+    pageCount: book.pageCount,
+    stock: book.stock,
+    inStock: book.stock > 0,
+    ratingAvg: Number(book.ratingAvg),
+    ratingCount: book.ratingCount,
+    publisher: book.publisher,
+    authors: book.authors.map((a) => a.author),
+    categories: book.categories.map((c) => c.category),
   };
 }
-
-export type BookView = ReturnType<typeof toBookView>;

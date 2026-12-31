@@ -9,7 +9,7 @@ import {
   Patch,
   Post,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthUser } from '../auth/auth.types';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CreateAddressDto, UpdateAddressDto, UpdateProfileDto } from './dto/users.dto';
@@ -17,31 +17,36 @@ import { UsersService } from './users.service';
 
 @ApiTags('users')
 @ApiBearerAuth()
-@Controller('me')
+@Controller('users/me')
 export class UsersController {
   constructor(private readonly users: UsersService) {}
 
   @Get()
-  profile(@CurrentUser() user: AuthUser) {
+  @ApiOperation({ summary: 'Current user profile' })
+  me(@CurrentUser() user: AuthUser) {
     return this.users.getProfile(user.id);
   }
 
   @Patch()
+  @ApiOperation({ summary: 'Update profile' })
   update(@CurrentUser() user: AuthUser, @Body() dto: UpdateProfileDto) {
     return this.users.updateProfile(user.id, dto);
   }
 
   @Get('addresses')
+  @ApiOperation({ summary: 'List addresses' })
   listAddresses(@CurrentUser() user: AuthUser) {
     return this.users.listAddresses(user.id);
   }
 
   @Post('addresses')
+  @ApiOperation({ summary: 'Add an address' })
   createAddress(@CurrentUser() user: AuthUser, @Body() dto: CreateAddressDto) {
     return this.users.createAddress(user.id, dto);
   }
 
   @Patch('addresses/:id')
+  @ApiOperation({ summary: 'Update an address' })
   updateAddress(
     @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
@@ -50,9 +55,10 @@ export class UsersController {
     return this.users.updateAddress(user.id, id, dto);
   }
 
-  @HttpCode(204)
   @Delete('addresses/:id')
-  async deleteAddress(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
-    await this.users.deleteAddress(user.id, id);
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Delete an address' })
+  removeAddress(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.users.removeAddress(user.id, id);
   }
 }

@@ -1,14 +1,14 @@
-import { computeTotals, PricingConfig } from './pricing';
+import { calculateTotals, lineTotal } from './pricing';
 
-const cfg: PricingConfig = {
-  taxRate: 0.08,
-  shippingFlatCents: 599,
-  freeShippingThresholdCents: 5000,
-};
+const cfg = { taxRate: 0.08, shippingFlatCents: 599, freeShippingOverCents: 5000 };
 
-describe('computeTotals', () => {
+describe('pricing', () => {
+  it('computes line totals in integer cents', () => {
+    expect(lineTotal(1999, 3)).toBe(5997);
+  });
+
   it('adds tax and flat shipping below the free-shipping threshold', () => {
-    expect(computeTotals(2000, cfg)).toEqual({
+    expect(calculateTotals(2000, cfg)).toEqual({
       subtotalCents: 2000,
       taxCents: 160,
       shippingCents: 599,
@@ -16,25 +16,14 @@ describe('computeTotals', () => {
     });
   });
 
-  it('waives shipping at exactly the threshold', () => {
-    const t = computeTotals(5000, cfg);
-    expect(t.shippingCents).toBe(0);
-    expect(t.totalCents).toBe(5400);
+  it('waives shipping at exactly the threshold and above', () => {
+    expect(calculateTotals(5000, cfg).shippingCents).toBe(0);
+    expect(calculateTotals(7000, cfg).shippingCents).toBe(0);
+    expect(calculateTotals(4999, cfg).shippingCents).toBe(599);
   });
 
-  it('just below the threshold still pays shipping', () => {
-    expect(computeTotals(4999, cfg).shippingCents).toBe(599);
-  });
-
-  it('rounds tax half-up to whole cents', () => {
-    // 1999 * 0.08 = 159.92 -> 160 ; 1006 * 0.05 = 50.3 -> 50 ; 1010 * 0.05 = 50.5 -> 51
-    expect(computeTotals(1999, cfg).taxCents).toBe(160);
-    expect(computeTotals(1006, { ...cfg, taxRate: 0.05 }).taxCents).toBe(50);
-    expect(computeTotals(1010, { ...cfg, taxRate: 0.05 }).taxCents).toBe(51);
-  });
-
-  it('charges nothing for an empty cart', () => {
-    expect(computeTotals(0, cfg)).toEqual({
+  it('charges nothing for an empty basket', () => {
+    expect(calculateTotals(0, cfg)).toEqual({
       subtotalCents: 0,
       taxCents: 0,
       shippingCents: 0,
@@ -42,15 +31,21 @@ describe('computeTotals', () => {
     });
   });
 
-  it('supports zero tax and zero shipping configuration', () => {
-    expect(
-      computeTotals(1000, { taxRate: 0, shippingFlatCents: 0, freeShippingThresholdCents: 0 })
-        .totalCents,
-    ).toBe(1000);
+  it('rounds tax to the nearest cent', () => {
+    expect(calculateTotals(1999, cfg).taxCents).toBe(160); // 159.92
+    expect(calculateTotals(1006, cfg).taxCents).toBe(80); // 80.48
+    expect(calculateTotals(1007, cfg).taxCents).toBe(81); // 80.56
   });
 
-  it('rejects invalid subtotals', () => {
-    expect(() => computeTotals(-1, cfg)).toThrow(RangeError);
-    expect(() => computeTotals(10.5, cfg)).toThrow(RangeError);
+  it('supports a zero tax rate', () => {
+    expect(calculateTotals(1000, { ...cfg, taxRate: 0 }).taxCents).toBe(0);
+  });
+
+  it('always yields integers that sum to the total', () => {
+    for (const subtotal of [1, 99, 333, 1234, 4999, 5001, 123456]) {
+      const t = calculateTotals(subtotal, cfg);
+      expect(Number.isInteger(t.taxCents)).toBe(true);
+      expect(t.totalCents).toBe(t.subtotalCents + t.taxCents + t.shippingCents);
+    }
   });
 });

@@ -1,53 +1,41 @@
+import { randomUUID } from 'crypto';
 import { INestApplication } from '@nestjs/common';
 import { Role } from '@prisma/client';
-import * as argon2 from 'argon2';
 import request from 'supertest';
 import { PrismaService } from '../../src/common/prisma/prisma.service';
 
-export interface Session {
+export interface TestUser {
   id: string;
   email: string;
+  password: string;
   accessToken: string;
   refreshToken: string;
 }
 
-let counter = 0;
+export const uniqueEmail = (prefix = 'user') => `${prefix}-${randomUUID()}@example.com`;
 
-export async function registerUser(app: INestApplication, email?: string): Promise<Session> {
-  const e = email ?? `user${++counter}-${Date.now()}@example.com`;
+export async function registerUser(app: INestApplication, prefix = 'user'): Promise<TestUser> {
+  const email = uniqueEmail(prefix);
+  const password = 'Sup3r-secret-pw';
   const res = await request(app.getHttpServer())
     .post('/api/v1/auth/register')
-    .send({ email: e, password: 'password-12345', firstName: 'Test', lastName: 'User' })
+    .send({ email, password, name: 'Test User' })
     .expect(201);
   return {
     id: res.body.user.id,
-    email: e,
-    accessToken: res.body.accessToken,
-    refreshToken: res.body.refreshToken,
-  };
-}
-
-export async function loginAdmin(app: INestApplication, prisma: PrismaService): Promise<Session> {
-  const email = `admin${++counter}-${Date.now()}@example.com`;
-  const user = await prisma.user.create({
-    data: {
-      email,
-      passwordHash: await argon2.hash('admin-password-123'),
-      role: Role.ADMIN,
-      firstName: 'Admin',
-      lastName: 'User',
-    },
-  });
-  const res = await request(app.getHttpServer())
-    .post('/api/v1/auth/login')
-    .send({ email, password: 'admin-password-123' })
-    .expect(200);
-  return {
-    id: user.id,
     email,
+    password,
     accessToken: res.body.accessToken,
     refreshToken: res.body.refreshToken,
   };
 }
 
-export const bearer = (s: Session) => ({ Authorization: `Bearer ${s.accessToken}` });
+export async function registerAdmin(app: INestApplication): Promise<TestUser> {
+  const user = await registerUser(app, 'admin');
+  await app.get(PrismaService).user.update({ where: { id: user.id }, data: { role: Role.ADMIN } });
+  return user;
+}
+
+export const bearer = (user: Pick<TestUser, 'accessToken'>) => ({
+  Authorization: `Bearer ${user.accessToken}`,
+});

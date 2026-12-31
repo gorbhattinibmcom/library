@@ -2,17 +2,17 @@ services:
   db:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: bookstore
-      POSTGRES_PASSWORD: bookstore
-      POSTGRES_DB: bookstore
+      POSTGRES_USER: ${POSTGRES_USER:?set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set in .env}
     ports:
       - '5432:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U bookstore -d bookstore']
+      test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
       interval: 5s
-      timeout: 5s
+      timeout: 3s
       retries: 10
 
   api:
@@ -21,36 +21,25 @@ services:
       db:
         condition: service_healthy
     ports:
-      - '3000:3000'
+      - '${PORT:-3000}:3000'
     environment:
-      NODE_ENV: production
+      NODE_ENV: ${NODE_ENV:-production}
       PORT: 3000
-      DATABASE_URL: postgresql://bookstore:bookstore@db:5432/bookstore?schema=public
-      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-only-secret-dev-only-secret-dev-only-secret}
-      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-dev-only-webhook-secret}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3001}
-      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@bookstore.local}
-      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-ChangeMe!12345}
-      SEED_CUSTOMER_EMAIL: ${SEED_CUSTOMER_EMAIL:-customer@bookstore.local}
-      SEED_CUSTOMER_PASSWORD: ${SEED_CUSTOMER_PASSWORD:-Customer!12345}
-
-  # Throwaway database for integration tests: docker compose --profile test up -d db-test
-  db-test:
-    profiles: ['test']
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: bookstore
-      POSTGRES_PASSWORD: bookstore
-      POSTGRES_DB: bookstore_test
-    ports:
-      - '5433:5432'
-    tmpfs:
-      - /var/lib/postgresql/data
-    healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U bookstore -d bookstore_test']
-      interval: 3s
-      timeout: 3s
-      retries: 10
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?schema=public
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set in .env}
+      JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS:-900}
+      JWT_REFRESH_TTL_DAYS: ${JWT_REFRESH_TTL_DAYS:-7}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      THROTTLE_TTL_MS: ${THROTTLE_TTL_MS:-60000}
+      THROTTLE_LIMIT: ${THROTTLE_LIMIT:-100}
+      AUTH_THROTTLE_LIMIT: ${AUTH_THROTTLE_LIMIT:-10}
+      TAX_RATE: ${TAX_RATE:-0.08}
+      SHIPPING_FLAT_CENTS: ${SHIPPING_FLAT_CENTS:-599}
+      FREE_SHIPPING_OVER_CENTS: ${FREE_SHIPPING_OVER_CENTS:-5000}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?set in .env}
+      SEED_ON_START: ${SEED_ON_START:-false}
 
 volumes:
   pgdata:

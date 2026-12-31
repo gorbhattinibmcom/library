@@ -1,124 +1,138 @@
-import { createHash, randomBytes, randomUUID } from 'crypto';
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { createHash, randomUUID } from 'crypto';
+import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Prisma, Role } from '@prisma/client';
 import * as argon2 from 'argon2';
-import { AppException, conflict } from '../common/errors/app.exception';
+import { conflict, unauthorized } from '../common/errors/app.exception';
 import { PrismaService } from '../common/prisma/prisma.service';
-import { USER_SELECT } from '../users/user.select';
+import { EnvVars } from '../config/env.validation';
+import { userSelect } from '../users/user.select';
+import { AccessTokenPayload, RefreshTokenPayload } from './auth.types';
 import { LoginDto, RegisterDto } from './dto/auth.dto';
 
-const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Verified against when the email is unknown, so login takes the same time either way. */
-let dummyHash: Promise<string> | undefined;
-const getDummyHash = () =>
-  (dummyHash ??= argon2.hash(randomBytes(16).toString('hex'), { type: argon2.argon2id }));
+const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
-const invalidCredentials = () =>
-  new AppException(HttpStatus.UNAUTHORIZED, 'INVALID_CREDENTIALS', 'Invalid email or password');
-const invalidRefresh = () =>
-  new AppException(HttpStatus.UNAUTHORIZED, 'INVALID_REFRESH_TOKEN', 'Invalid refresh token');
+type TokenUser = { id: string; role: Role };
 
 @Injectable()
 export class AuthService {
+  // Verified against when the email is unknown so response time does not reveal which emails exist.
+  private dummyHash?: Promise<string>;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
-    private readonly config: ConfigService,
+    private readonly config: ConfigService<EnvVars, true>,
   ) {}
 
   async register(dto: RegisterDto) {
-    const passwordHash = await argon2.hash(dto.password, { type: argon2.argon2id });
+    const passwordHash = await argon2.hash(dto.password);
     try {
       const user = await this.prisma.user.create({
-        data: {
-          email: dto.email,
-          passwordHash,
-          firstName: dto.firstName,
-          lastName: dto.lastName,
-          role: Role.CUSTOMER, // admins are never created through the API
-        },
-        select: USER_SELECT,
+        data: { email: dto.email, name: dto.name, passwordHash, role: Role.CUSTOMER },
+        select: userSelect,
       });
-      return { user, ...(await this.issueTokens(user.id, user.role)) };
+      return { user, ...(await this.issueTokens(user)) };
     } catch (e) {
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
-        throw conflict('EMAIL_TAKEN', 'Email is already registered');
+        throw conflict('EMAIL_TAKEN', 'An account with this email already exists');
       }
       throw e;
     }
   }
 
   async login(dto: LoginDto) {
-    const found = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-      select: { ...USER_SELECT, passwordHash: true },
-    });
-    const valid = await argon2.verify(found?.passwordHash ?? (await getDummyHash()), dto.password);
-    if (!found || !valid) throw invalidCredentials();
+    const found = await this.prisma.user.findUnique({ where: { email: dto.email } });
+    const hash = found?.passwordHash ?? (await this.getDummyHash());
+    const ok = await argon2.verify(hash, dto.password);
+    if (!found || !ok) throw unauthorized('Invalid email or password');
     const { passwordHash: _omit, ...user } = found;
-    return { user, ...(await this.issueTokens(user.id, user.role)) };
+    return {
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        createdAt: user.createdAt,
+      },
+      ...(await this.issueTokens(user)),
+    };
   }
 
-  /** Rotates the refresh token. Presenting an already-used token revokes the whole family. */
-  async refresh(rawToken: string) {
-    const record = await this.prisma.refreshToken.findUnique({
-      where: { tokenHash: hashToken(rawToken) },
+  /** Rotates the refresh token. Presenting an already-used token revokes every session of that user. */
+  async refresh(refreshToken: string) {
+    const payload = await this.verifyRefresh(refreshToken);
+    const stored = await this.prisma.refreshToken.findUnique({
+      where: { tokenHash: sha256(refreshToken) },
       include: { user: { select: { id: true, role: true } } },
     });
-    if (!record) throw invalidRefresh();
-
-    if (record.revokedAt) {
-      await this.revokeFamily(record.familyId);
-      throw new AppException(
-        HttpStatus.UNAUTHORIZED,
-        'REFRESH_TOKEN_REUSED',
-        'Refresh token was already used; all sessions in this family were revoked',
-      );
+    if (!stored || stored.userId !== payload.sub || stored.expiresAt < new Date()) {
+      throw unauthorized('Invalid refresh token');
     }
-    if (record.expiresAt <= new Date()) throw invalidRefresh();
-
     // Atomic claim: only one concurrent request can flip revokedAt from null.
     const claimed = await this.prisma.refreshToken.updateMany({
-      where: { id: record.id, revokedAt: null },
+      where: { id: stored.id, revokedAt: null },
       data: { revokedAt: new Date() },
     });
     if (claimed.count === 0) {
-      await this.revokeFamily(record.familyId);
-      throw invalidRefresh();
+      await this.prisma.refreshToken.updateMany({
+        where: { userId: stored.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      throw unauthorized('Refresh token reuse detected; please log in again');
     }
-    return this.issueTokens(record.user.id, record.user.role, record.familyId);
+    return this.issueTokens(stored.user);
   }
 
-  async logout(userId: string, rawToken: string): Promise<void> {
-    const record = await this.prisma.refreshToken.findFirst({
-      where: { tokenHash: hashToken(rawToken), userId },
-    });
-    if (record) await this.revokeFamily(record.familyId);
-  }
-
-  private revokeFamily(familyId: string) {
-    return this.prisma.refreshToken.updateMany({
-      where: { familyId, revokedAt: null },
+  async logout(userId: string, refreshToken: string) {
+    await this.prisma.refreshToken.updateMany({
+      where: { tokenHash: sha256(refreshToken), userId, revokedAt: null },
       data: { revokedAt: new Date() },
     });
   }
 
-  private async issueTokens(userId: string, role: Role, familyId: string = randomUUID()) {
-    const expiresIn = this.config.get<number>('JWT_ACCESS_TTL_SECONDS', 900);
-    const ttlDays = this.config.get<number>('REFRESH_TOKEN_TTL_DAYS', 7);
-    const accessToken = await this.jwt.signAsync({ sub: userId, role }, { expiresIn });
-    const refreshToken = randomBytes(48).toString('base64url');
+  private async issueTokens(user: TokenUser) {
+    const accessTtl = this.config.get('JWT_ACCESS_TTL_SECONDS', { infer: true });
+    const refreshDays = this.config.get('JWT_REFRESH_TTL_DAYS', { infer: true });
+
+    const accessPayload: AccessTokenPayload = { sub: user.id, role: user.role };
+    const refreshPayload: RefreshTokenPayload = { sub: user.id, jti: randomUUID() };
+
+    const [accessToken, refreshToken] = await Promise.all([
+      this.jwt.signAsync(accessPayload, {
+        secret: this.config.get('JWT_ACCESS_SECRET', { infer: true }),
+        expiresIn: accessTtl,
+      }),
+      this.jwt.signAsync(refreshPayload, {
+        secret: this.config.get('JWT_REFRESH_SECRET', { infer: true }),
+        expiresIn: `${refreshDays}d`,
+      }),
+    ]);
     await this.prisma.refreshToken.create({
       data: {
-        userId,
-        familyId,
-        tokenHash: hashToken(refreshToken),
-        expiresAt: new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000),
+        userId: user.id,
+        tokenHash: sha256(refreshToken),
+        expiresAt: new Date(Date.now() + refreshDays * DAY_MS),
       },
     });
-    return { accessToken, refreshToken, tokenType: 'Bearer' as const, expiresIn };
+    return { accessToken, refreshToken, tokenType: 'Bearer', expiresIn: accessTtl };
+  }
+
+  private async verifyRefresh(token: string): Promise<RefreshTokenPayload> {
+    try {
+      return await this.jwt.verifyAsync<RefreshTokenPayload>(token, {
+        secret: this.config.get('JWT_REFRESH_SECRET', { infer: true }),
+      });
+    } catch {
+      throw unauthorized('Invalid refresh token');
+    }
+  }
+
+  private getDummyHash() {
+    this.dummyHash ??= argon2.hash(randomUUID());
+    return this.dummyHash;
   }
 }

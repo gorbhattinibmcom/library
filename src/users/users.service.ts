@@ -2,20 +2,20 @@ import { Injectable } from '@nestjs/common';
 import { notFound } from '../common/errors/app.exception';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { CreateAddressDto, UpdateAddressDto, UpdateProfileDto } from './dto/users.dto';
-import { USER_SELECT } from './user.select';
+import { userSelect } from './user.select';
 
 @Injectable()
 export class UsersService {
   constructor(private readonly prisma: PrismaService) {}
 
   async getProfile(userId: string) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: USER_SELECT });
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: userSelect });
     if (!user) throw notFound('User');
     return user;
   }
 
   updateProfile(userId: string, dto: UpdateProfileDto) {
-    return this.prisma.user.update({ where: { id: userId }, data: dto, select: USER_SELECT });
+    return this.prisma.user.update({ where: { id: userId }, data: dto, select: userSelect });
   }
 
   listAddresses(userId: string) {
@@ -25,39 +25,31 @@ export class UsersService {
     });
   }
 
-  async getAddress(userId: string, id: string) {
-    const address = await this.prisma.address.findFirst({ where: { id, userId } });
-    if (!address) throw notFound('Address');
-    return address;
-  }
-
+  /** The first address becomes the default automatically. */
   createAddress(userId: string, dto: CreateAddressDto) {
     return this.prisma.$transaction(async (tx) => {
-      if (dto.isDefault) {
-        await tx.address.updateMany({
-          where: { userId, isDefault: true },
-          data: { isDefault: false },
-        });
+      const existing = await tx.address.count({ where: { userId } });
+      const isDefault = existing === 0 || dto.isDefault === true;
+      if (isDefault) {
+        await tx.address.updateMany({ where: { userId }, data: { isDefault: false } });
       }
-      return tx.address.create({ data: { ...dto, userId } });
+      return tx.address.create({ data: { ...dto, userId, isDefault } });
     });
   }
 
-  async updateAddress(userId: string, id: string, dto: UpdateAddressDto) {
-    await this.getAddress(userId, id);
+  updateAddress(userId: string, id: string, dto: UpdateAddressDto) {
     return this.prisma.$transaction(async (tx) => {
+      const address = await tx.address.findFirst({ where: { id, userId } });
+      if (!address) throw notFound('Address');
       if (dto.isDefault) {
-        await tx.address.updateMany({
-          where: { userId, isDefault: true, NOT: { id } },
-          data: { isDefault: false },
-        });
+        await tx.address.updateMany({ where: { userId }, data: { isDefault: false } });
       }
       return tx.address.update({ where: { id }, data: dto });
     });
   }
 
-  async deleteAddress(userId: string, id: string): Promise<void> {
-    await this.getAddress(userId, id);
-    await this.prisma.address.delete({ where: { id } });
+  async removeAddress(userId: string, id: string) {
+    const { count } = await this.prisma.address.deleteMany({ where: { id, userId } });
+    if (count === 0) throw notFound('Address');
   }
 }

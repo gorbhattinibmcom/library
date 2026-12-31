@@ -1,81 +1,74 @@
-import { randomBytes } from 'crypto';
-import { Injectable } from '@nestjs/common';
+import { randomUUID } from 'crypto';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { OrderStatus, Prisma } from '@prisma/client';
-import { Page, toPage } from '../common/dto/pagination.dto';
+import { OrderStatus, PaymentStatus, Prisma } from '@prisma/client';
+import { PaginationQueryDto, skipTake, toPage } from '../common/dto/pagination.dto';
 import { badRequest, conflict, notFound } from '../common/errors/app.exception';
-import { computeTotals, PricingConfig } from '../common/money/pricing';
-import { PrismaService, Tx } from '../common/prisma/prisma.service';
+import { calculateTotals, lineTotal, pricingConfigFrom } from '../common/money/pricing';
+import { PrismaService } from '../common/prisma/prisma.service';
+import { EnvVars } from '../config/env.validation';
 import { InventoryService } from '../inventory/inventory.service';
-import { PaymentRefundService } from '../payments/core/payment-refund.service';
-import { CheckoutDto, ListOrdersQueryDto } from './dto/orders.dto';
-import { Actor, assertTransition } from './order-state.machine';
-import { ORDER_INCLUDE, OrderView, toOrderSummary, toOrderView } from './order.view';
+import { PAYMENT_PROVIDER, PaymentProvider, RefundInput } from '../payments/core/payment-provider';
+import { CheckoutDto } from './dto/orders.dto';
+import { assertTransition } from './order-state.machine';
+import { orderInclude, toOrderView } from './order.view';
 
-const TX_OPTIONS = { timeout: 15_000, maxWait: 10_000 };
+const TX_OPTIONS = { maxWait: 10_000, timeout: 15_000 };
 
-/** e.g. BK-20260128-7F3A9C2E */
-const newOrderNumber = () => {
-  const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  return `BK-${day}-${randomBytes(4).toString('hex').toUpperCase()}`;
-};
+export interface TransitionResult {
+  order: Prisma.OrderGetPayload<{ include: typeof orderInclude }>;
+  refunds: RefundInput[];
+}
 
 @Injectable()
 export class OrdersService {
+  private readonly logger = new Logger(OrdersService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly inventory: InventoryService,
-    private readonly refunds: PaymentRefundService,
-    private readonly config: ConfigService,
+    private readonly config: ConfigService<EnvVars, true>,
+    @Inject(PAYMENT_PROVIDER) private readonly provider: PaymentProvider,
   ) {}
 
   /**
-   * Turns the cart into an order in ONE transaction: re-price from current book prices, reserve
-   * stock atomically, snapshot items and address, empty the cart. Any failure (e.g. out of stock)
-   * rolls everything back.
+   * Turns the caller's cart into a PENDING order in ONE transaction: lock cart, decrement
+   * stock (atomic, see InventoryService), snapshot prices, create order, clear cart.
+   * If anything fails, nothing is kept.
    */
-  async checkout(userId: string, dto: CheckoutDto): Promise<OrderView> {
-    const orderId = await this.prisma.$transaction(async (tx) => {
-      // Serialize concurrent checkouts of the same cart (double click / client retry): the second
-      // one waits here, then finds the cart already emptied.
-      await tx.$queryRaw`SELECT "id" FROM "carts" WHERE "userId" = ${userId}::uuid FOR UPDATE`;
-
-      const cart = await tx.cart.findUnique({
-        where: { userId },
-        include: { items: { include: { book: true } } },
-      });
-      if (!cart || cart.items.length === 0) throw badRequest('EMPTY_CART', 'Your cart is empty');
+  async checkout(userId: string, dto: CheckoutDto) {
+    const orderId = randomUUID();
+    const order = await this.prisma.$transaction(async (tx) => {
+      // Serializes concurrent checkouts by the same user: the second one finds an empty cart.
+      const locked = await tx.$queryRaw<{ id: string }[]>`
+        SELECT "id" FROM "Cart" WHERE "userId" = ${userId}::uuid FOR UPDATE`;
+      const cartId = locked[0]?.id;
+      const items = cartId ? await tx.cartItem.findMany({ where: { cartId } }) : [];
+      if (!cartId || items.length === 0) throw badRequest('EMPTY_CART', 'Your cart is empty');
 
       const address = await tx.address.findFirst({ where: { id: dto.addressId, userId } });
       if (!address) throw notFound('Address');
-      const user = await tx.user.findUniqueOrThrow({
-        where: { id: userId },
-        select: { firstName: true, lastName: true },
-      });
 
-      const unavailable = cart.items.filter((i) => i.book.deletedAt);
-      if (unavailable.length > 0) {
-        throw conflict('BOOK_UNAVAILABLE', 'Some books in your cart are no longer available', {
-          bookIds: unavailable.map((i) => i.bookId),
-        });
-      }
-      const currencies = new Set(cart.items.map((i) => i.book.currency));
+      const lines = await this.inventory.reserve(
+        tx,
+        items.map((i) => ({ bookId: i.bookId, quantity: i.quantity })),
+        orderId,
+      );
+      const currencies = new Set(lines.map((l) => l.currency));
       if (currencies.size > 1) {
         throw conflict('CURRENCY_MISMATCH', 'All items in an order must use the same currency');
       }
+      const subtotal = lines.reduce((sum, l) => sum + lineTotal(l.priceCents, l.quantity), 0);
+      const totals = calculateTotals(subtotal, pricingConfigFrom(this.config));
 
-      const subtotal = cart.items.reduce((sum, i) => sum + i.book.priceCents * i.quantity, 0);
-      const totals = computeTotals(subtotal, this.pricing());
-
-      const order = await tx.order.create({
+      const created = await tx.order.create({
         data: {
-          orderNumber: newOrderNumber(),
+          id: orderId,
           userId,
-          status: OrderStatus.PENDING,
-          currency: [...currencies][0],
+          currency: lines[0].currency,
           ...totals,
           shippingAddress: {
-            name: `${user.firstName} ${user.lastName}`,
+            recipient: address.recipient,
             line1: address.line1,
             line2: address.line2,
             city: address.city,
@@ -84,121 +77,162 @@ export class OrdersService {
             country: address.country,
           },
           items: {
-            create: cart.items.map((i) => ({
-              bookId: i.bookId,
-              titleSnapshot: i.book.title,
-              isbnSnapshot: i.book.isbn,
-              unitPriceCents: i.book.priceCents,
-              quantity: i.quantity,
+            create: lines.map((l) => ({
+              bookId: l.bookId,
+              titleSnapshot: l.title,
+              isbnSnapshot: l.isbn,
+              unitPriceCents: l.priceCents,
+              quantity: l.quantity,
             })),
           },
         },
+        include: orderInclude,
       });
-
-      await this.inventory.reserve(
-        tx,
-        cart.items.map((i) => ({ bookId: i.bookId, quantity: i.quantity })),
-        order.id,
-      );
-      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
-      return order.id;
+      await tx.cartItem.deleteMany({ where: { cartId } });
+      return created;
     }, TX_OPTIONS);
-
-    return this.getForUser(userId, orderId);
-  }
-
-  async list(userId: string, query: ListOrdersQueryDto) {
-    const where: Prisma.OrderWhereInput = { userId, ...(query.status && { status: query.status }) };
-    return this.page(where, query);
-  }
-
-  async getForUser(userId: string, id: string): Promise<OrderView> {
-    const order = await this.prisma.order.findFirst({
-      where: { id, userId },
-      include: ORDER_INCLUDE,
-    });
-    if (!order) throw notFound('Order');
     return toOrderView(order);
   }
 
-  async getAny(id: string): Promise<OrderView> {
-    const order = await this.prisma.order.findUnique({ where: { id }, include: ORDER_INCLUDE });
-    if (!order) throw notFound('Order');
-    return toOrderView(order);
-  }
-
-  /** Customer cancels their own order (only allowed while PENDING). */
-  async cancel(userId: string, id: string): Promise<OrderView> {
-    await this.getForUser(userId, id); // 404 for orders that are not theirs
-    await this.transition(id, OrderStatus.CANCELLED, 'CUSTOMER');
-    return this.getForUser(userId, id);
-  }
-
-  /**
-   * Moves an order to a new status, enforcing the state machine, with optimistic locking.
-   * Side effects: CANCELLED restores stock; CANCELLED-from-PAID and REFUNDED refund the payment.
-   * Pass `tx` to join the caller's transaction (e.g. the payment webhook).
-   */
-  async transition(orderId: string, to: OrderStatus, actor: Actor, tx?: Tx): Promise<void> {
-    if (tx) return this.applyTransition(tx, orderId, to, actor);
-    await this.prisma.$transaction((t) => this.applyTransition(t, orderId, to, actor), TX_OPTIONS);
-  }
-
-  /** Admin: list all orders. */
-  async listAll(where: Prisma.OrderWhereInput, query: ListOrdersQueryDto) {
-    return this.page(where, query);
-  }
-
-  // ---------- internals ----------
-
-  private async applyTransition(tx: Tx, orderId: string, to: OrderStatus, actor: Actor) {
-    const order = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
-    if (!order) throw notFound('Order');
-    assertTransition(order.status, to, actor);
-
-    const updated = await tx.order.updateMany({
-      where: { id: orderId, status: order.status, version: order.version },
-      data: { status: to, version: { increment: 1 } },
-    });
-    if (updated.count === 0) {
-      throw conflict('CONCURRENT_MODIFICATION', 'The order was modified by another request; retry');
-    }
-
-    if (to === OrderStatus.CANCELLED) {
-      await this.inventory.release(
-        tx,
-        order.items.map((i) => ({ bookId: i.bookId, quantity: i.quantity })),
-        orderId,
-      );
-    }
-    const needsRefund =
-      to === OrderStatus.REFUNDED ||
-      (to === OrderStatus.CANCELLED && order.status === OrderStatus.PAID);
-    if (needsRefund) await this.refunds.refundOrder(tx, orderId);
-  }
-
-  private async page(
-    where: Prisma.OrderWhereInput,
-    query: ListOrdersQueryDto,
-  ): Promise<Page<ReturnType<typeof toOrderSummary>>> {
+  async listForUser(userId: string, query: PaginationQueryDto) {
+    const where = { userId };
     const [total, rows] = await this.prisma.$transaction([
       this.prisma.order.count({ where }),
       this.prisma.order.findMany({
         where,
+        include: orderInclude,
         orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
-        skip: query.skip,
-        take: query.limit,
-        include: { _count: { select: { items: true } } },
+        ...skipTake(query),
       }),
     ]);
-    return toPage(rows.map(toOrderSummary), total, query.page, query.limit);
+    return toPage(rows.map(toOrderView), total, query.page, query.limit);
   }
 
-  private pricing(): PricingConfig {
-    return {
-      taxRate: this.config.get<number>('TAX_RATE', 0.08),
-      shippingFlatCents: this.config.get<number>('SHIPPING_FLAT_CENTS', 599),
-      freeShippingThresholdCents: this.config.get<number>('FREE_SHIPPING_THRESHOLD_CENTS', 5000),
-    };
+  async getForUser(userId: string, id: string) {
+    // Scoped by userId: someone else's order is indistinguishable from a missing one.
+    const order = await this.prisma.order.findFirst({
+      where: { id, userId },
+      include: orderInclude,
+    });
+    if (!order) throw notFound('Order');
+    return toOrderView(order);
+  }
+
+  async listAll(query: PaginationQueryDto, status?: OrderStatus) {
+    const where: Prisma.OrderWhereInput = status ? { status } : {};
+    const [total, rows] = await this.prisma.$transaction([
+      this.prisma.order.count({ where }),
+      this.prisma.order.findMany({
+        where,
+        include: orderInclude,
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        ...skipTake(query),
+      }),
+    ]);
+    return toPage(rows.map(toOrderView), total, query.page, query.limit);
+  }
+
+  async getAny(id: string) {
+    const order = await this.prisma.order.findUnique({ where: { id }, include: orderInclude });
+    if (!order) throw notFound('Order');
+    return toOrderView(order);
+  }
+
+  /** Customers may only cancel while the order is still PENDING (unpaid). */
+  cancelOwn(userId: string, id: string) {
+    return this.changeStatus(id, OrderStatus.CANCELLED, {
+      userId,
+      guard: (current) => {
+        if (current !== OrderStatus.PENDING) {
+          throw conflict('ORDER_NOT_CANCELLABLE', 'Only pending orders can be cancelled');
+        }
+      },
+    });
+  }
+
+  /** Validated status change used by admins and customers; runs refunds after commit. */
+  async changeStatus(
+    id: string,
+    to: OrderStatus,
+    opts: { userId?: string; guard?: (current: OrderStatus) => void } = {},
+  ) {
+    const { order, refunds } = await this.prisma.$transaction(
+      (tx) => this.transition(tx, id, to, opts),
+      TX_OPTIONS,
+    );
+    await this.issueRefunds(refunds);
+    return toOrderView(order);
+  }
+
+  /**
+   * Applies one status change inside the caller's transaction. The order row is locked first,
+   * so racing transitions (e.g. cancel vs. payment webhook) are serialized and re-validated.
+   * Cancelling restores stock; cancelling/refunding settles the order's payments.
+   */
+  async transition(
+    tx: Prisma.TransactionClient,
+    id: string,
+    to: OrderStatus,
+    opts: { userId?: string; guard?: (current: OrderStatus) => void } = {},
+  ): Promise<TransitionResult> {
+    const rows = opts.userId
+      ? await tx.$queryRaw<{ status: OrderStatus }[]>`
+          SELECT "status" FROM "Order"
+          WHERE "id" = ${id}::uuid AND "userId" = ${opts.userId}::uuid FOR UPDATE`
+      : await tx.$queryRaw<{ status: OrderStatus }[]>`
+          SELECT "status" FROM "Order" WHERE "id" = ${id}::uuid FOR UPDATE`;
+    if (rows.length === 0) throw notFound('Order');
+    const current = rows[0].status;
+    opts.guard?.(current);
+    assertTransition(current, to);
+
+    const refunds: RefundInput[] = [];
+    if (to === OrderStatus.CANCELLED) {
+      const items = await tx.orderItem.findMany({ where: { orderId: id } });
+      await this.inventory.release(
+        tx,
+        items.map((i) => ({ bookId: i.bookId, quantity: i.quantity })),
+        id,
+      );
+    }
+    if (to === OrderStatus.CANCELLED || to === OrderStatus.REFUNDED) {
+      const paid = await tx.payment.findMany({
+        where: { orderId: id, status: PaymentStatus.SUCCEEDED },
+      });
+      for (const p of paid) {
+        if (p.providerRef) {
+          refunds.push({
+            providerRef: p.providerRef,
+            amountCents: p.amountCents,
+            currency: p.currency,
+          });
+        }
+      }
+      await tx.payment.updateMany({
+        where: { orderId: id, status: PaymentStatus.SUCCEEDED },
+        data: { status: PaymentStatus.REFUNDED },
+      });
+      await tx.payment.updateMany({
+        where: { orderId: id, status: PaymentStatus.PENDING },
+        data: { status: PaymentStatus.FAILED },
+      });
+    }
+    const order = await tx.order.update({
+      where: { id },
+      data: { status: to },
+      include: orderInclude,
+    });
+    return { order, refunds };
+  }
+
+  /** Provider refunds happen after commit; a failure is logged for follow-up, not rolled back. */
+  async issueRefunds(refunds: RefundInput[]) {
+    for (const refund of refunds) {
+      try {
+        await this.provider.refund(refund);
+      } catch (err) {
+        this.logger.error(`Refund failed for ${refund.providerRef}: ${(err as Error).message}`);
+      }
+    }
   }
 }

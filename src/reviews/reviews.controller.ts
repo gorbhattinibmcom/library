@@ -4,14 +4,13 @@ import {
   Delete,
   Get,
   HttpCode,
-  HttpStatus,
   Param,
   ParseUUIDPipe,
   Patch,
   Post,
   Query,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthUser } from '../auth/auth.types';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { PaginationQueryDto } from '../common/dto/pagination.dto';
@@ -26,12 +25,14 @@ export class ReviewsController {
 
   @Public()
   @Get('books/:bookId/reviews')
+  @ApiOperation({ summary: 'List reviews for a book' })
   list(@Param('bookId', ParseUUIDPipe) bookId: string, @Query() query: PaginationQueryDto) {
     return this.reviews.listForBook(bookId, query);
   }
 
   @ApiBearerAuth()
   @Post('books/:bookId/reviews')
+  @ApiOperation({ summary: 'Review a book (verified purchasers only, one per book)' })
   create(
     @CurrentUser() user: AuthUser,
     @Param('bookId', ParseUUIDPipe) bookId: string,
@@ -42,6 +43,7 @@ export class ReviewsController {
 
   @ApiBearerAuth()
   @Patch('reviews/:id')
+  @ApiOperation({ summary: 'Edit your review' })
   update(
     @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
@@ -51,8 +53,9 @@ export class ReviewsController {
   }
 
   @ApiBearerAuth()
+  @HttpCode(204)
   @Delete('reviews/:id')
-  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Delete your review (admins may delete any)' })
   remove(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
     return this.reviews.remove(user, id);
   }

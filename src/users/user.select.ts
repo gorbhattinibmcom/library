@@ -1,11 +1,10 @@
 import { Prisma } from '@prisma/client';
 
-/** Fields of User that are safe to return to clients (never the password hash). */
-export const USER_SELECT = {
+/** Public projection of a user; never includes passwordHash. */
+export const userSelect = {
   id: true,
   email: true,
+  name: true,
   role: true,
-  firstName: true,
-  lastName: true,
   createdAt: true,
 } satisfies Prisma.UserSelect;

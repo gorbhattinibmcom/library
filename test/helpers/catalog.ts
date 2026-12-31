@@ -1,51 +1,60 @@
-import { Book } from '@prisma/client';
+import { randomInt, randomUUID } from 'crypto';
+import { INestApplication } from '@nestjs/common';
 import { PrismaService } from '../../src/common/prisma/prisma.service';
-import { slugify } from '../../src/common/util/slug';
+import { isbn13CheckDigit } from '../../src/common/util/isbn';
 
-let isbnCounter = 0;
-/** Unique 13-digit string (checksum is not enforced by the database). */
-const nextIsbn = () => String(9780000000000 + ++isbnCounter);
+export const uniqueIsbn = () => {
+  const first12 = `979${String(randomInt(0, 1e9)).padStart(9, '0')}`;
+  return `${first12}${isbn13CheckDigit(first12)}`;
+};
 
-export interface MakeBook {
-  title: string;
-  authors?: string[];
-  categories?: string[];
+/** Random letters-only token that is safe to use as a unique search term. */
+export const uniqueWord = (prefix = 'zq') =>
+  prefix +
+  randomUUID()
+    .replace(/[^a-f]/g, '')
+    .slice(0, 10)
+    .padEnd(10, 'x');
+
+export interface BookSeed {
+  title?: string;
   priceCents?: number;
   stock?: number;
-  publishedAt?: string;
-  isbn?: string;
-  description?: string;
+  currency?: string;
+  publishedAt?: Date;
   ratingAvg?: number;
   ratingCount?: number;
-  deleted?: boolean;
+  authorIds?: string[];
+  categoryIds?: string[];
+  deletedAt?: Date | null;
 }
 
-/** Creates a book (and its authors/categories if missing) directly in the database. */
-export async function makeBook(prisma: PrismaService, b: MakeBook): Promise<Book> {
-  const authorIds: string[] = [];
-  for (const name of b.authors ?? ['Anon Author']) {
-    const existing = await prisma.author.findFirst({ where: { name } });
-    authorIds.push((existing ?? (await prisma.author.create({ data: { name } }))).id);
-  }
-  const categoryIds: string[] = [];
-  for (const name of b.categories ?? []) {
-    const slug = slugify(name);
-    const c = await prisma.category.upsert({ where: { slug }, update: {}, create: { name, slug } });
-    categoryIds.push(c.id);
-  }
+export async function createBook(app: INestApplication, seed: BookSeed = {}) {
+  const prisma = app.get(PrismaService);
   return prisma.book.create({
     data: {
-      isbn: b.isbn ?? nextIsbn(),
-      title: b.title,
-      description: b.description,
-      priceCents: b.priceCents ?? 1500,
-      stock: b.stock ?? 10,
-      publishedAt: b.publishedAt ? new Date(b.publishedAt) : undefined,
-      ratingAvg: b.ratingAvg ?? 0,
-      ratingCount: b.ratingCount ?? 0,
-      deletedAt: b.deleted ? new Date() : undefined,
-      authors: { create: authorIds.map((authorId, position) => ({ authorId, position })) },
-      categories: { create: categoryIds.map((categoryId) => ({ categoryId })) },
+      isbn: uniqueIsbn(),
+      title: seed.title ?? `Test Book ${uniqueWord()}`,
+      description: 'A test book',
+      priceCents: seed.priceCents ?? 1500,
+      currency: seed.currency ?? 'USD',
+      stock: seed.stock ?? 10,
+      publishedAt: seed.publishedAt,
+      ratingAvg: seed.ratingAvg ?? 0,
+      ratingCount: seed.ratingCount ?? 0,
+      deletedAt: seed.deletedAt ?? null,
+      authors: { create: (seed.authorIds ?? []).map((authorId) => ({ authorId })) },
+      categories: { create: (seed.categoryIds ?? []).map((categoryId) => ({ categoryId })) },
     },
+  });
+}
+
+export function createAuthor(app: INestApplication, name = `Author ${uniqueWord()}`) {
+  return app.get(PrismaService).author.create({ data: { name } });
+}
+
+export function createCategory(app: INestApplication, name = `Cat ${uniqueWord()}`) {
+  return app.get(PrismaService).category.create({
+    data: { name, slug: `${uniqueWord('slug')}` },
   });
 }

@@ -9,7 +9,7 @@ import {
   Patch,
   Post,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthUser } from '../auth/auth.types';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CartService } from './cart.service';
@@ -22,16 +22,19 @@ export class CartController {
   constructor(private readonly cart: CartService) {}
 
   @Get()
+  @ApiOperation({ summary: 'Current cart with live prices, availability and totals' })
   get(@CurrentUser() user: AuthUser) {
-    return this.cart.get(user.id);
+    return this.cart.getCart(user.id);
   }
 
   @Post('items')
+  @ApiOperation({ summary: 'Add a book (increments quantity if already in the cart)' })
   add(@CurrentUser() user: AuthUser, @Body() dto: AddCartItemDto) {
     return this.cart.addItem(user.id, dto);
   }
 
   @Patch('items/:bookId')
+  @ApiOperation({ summary: 'Set the quantity of a cart line' })
   update(
     @CurrentUser() user: AuthUser,
     @Param('bookId', ParseUUIDPipe) bookId: string,
@@ -41,13 +44,15 @@ export class CartController {
   }
 
   @Delete('items/:bookId')
+  @ApiOperation({ summary: 'Remove a book from the cart' })
   remove(@CurrentUser() user: AuthUser, @Param('bookId', ParseUUIDPipe) bookId: string) {
     return this.cart.removeItem(user.id, bookId);
   }
 
-  @HttpCode(204)
   @Delete()
-  async clear(@CurrentUser() user: AuthUser) {
-    await this.cart.clear(user.id);
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Empty the cart' })
+  clear(@CurrentUser() user: AuthUser) {
+    return this.cart.clear(user.id);
   }
 }

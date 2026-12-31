@@ -2,52 +2,48 @@ import { ApiProperty } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import { IsEmail, IsNotEmpty, IsString, MaxLength, MinLength } from 'class-validator';
 
-const normalizeEmail = ({ value }: { value: unknown }) =>
+const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
+const trimLower = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim().toLowerCase() : value;
 
 export class RegisterDto {
   @ApiProperty({ example: 'reader@example.com' })
-  @Transform(normalizeEmail)
+  @Transform(trimLower)
   @IsEmail()
   @MaxLength(254)
   email: string;
 
-  @ApiProperty({ minLength: 10, maxLength: 128 })
+  @ApiProperty({ minLength: 8, maxLength: 128 })
   @IsString()
-  @MinLength(10)
+  @MinLength(8)
   @MaxLength(128)
   password: string;
 
-  @ApiProperty()
+  @ApiProperty({ example: 'Ada Reader' })
+  @Transform(trim)
   @IsString()
   @IsNotEmpty()
   @MaxLength(100)
-  firstName: string;
-
-  @ApiProperty()
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(100)
-  lastName: string;
+  name: string;
 }
 
 export class LoginDto {
   @ApiProperty()
-  @Transform(normalizeEmail)
+  @Transform(trimLower)
   @IsEmail()
+  @MaxLength(254)
   email: string;
 
   @ApiProperty()
   @IsString()
-  @IsNotEmpty()
   @MaxLength(128)
   password: string;
 }
 
-export class RefreshTokenDto {
+export class RefreshDto {
   @ApiProperty()
   @IsString()
   @IsNotEmpty()
-  @MaxLength(512)
+  @MaxLength(2048)
   refreshToken: string;
 }

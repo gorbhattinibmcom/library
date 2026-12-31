@@ -1,165 +1,155 @@
-import { createHash } from 'crypto';
-import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Prisma, Role } from '@prisma/client';
+import * as argon2 from 'argon2';
+import { AppException } from '../common/errors/app.exception';
 import { AuthService } from './auth.service';
 
-const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+const config = {
+  get: (key: string) =>
+    ({
+      JWT_ACCESS_SECRET: 'a'.repeat(32),
+      JWT_REFRESH_SECRET: 'b'.repeat(32),
+      JWT_ACCESS_TTL_SECONDS: 900,
+      JWT_REFRESH_TTL_DAYS: 7,
+    })[key],
+};
 
-function setup() {
+function build() {
   const prisma = {
     user: { create: jest.fn(), findUnique: jest.fn() },
     refreshToken: {
       create: jest.fn().mockResolvedValue({}),
       findUnique: jest.fn(),
-      findFirst: jest.fn(),
-      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      updateMany: jest.fn(),
     },
   };
-  const jwt = { signAsync: jest.fn().mockResolvedValue('signed.jwt') } as unknown as JwtService;
-  const config = {
-    get: (k: string, d: unknown) =>
-      ({ JWT_ACCESS_TTL_SECONDS: 900, REFRESH_TOKEN_TTL_DAYS: 7 })[k] ?? d,
-  } as unknown as ConfigService;
-  const service = new AuthService(prisma as any, jwt, config);
-  return { prisma, jwt, service };
+  const service = new AuthService(prisma as any, new JwtService(), config as any);
+  return { prisma, service };
 }
 
-const dto = { email: 'a@b.com', password: 'correct-horse-battery', firstName: 'A', lastName: 'B' };
+const user = { id: 'u1', email: 'a@b.co', name: 'A', role: Role.CUSTOMER, createdAt: new Date() };
 
 describe('AuthService', () => {
-  describe('register', () => {
-    it('creates a CUSTOMER with a hashed password and returns tokens', async () => {
-      const { prisma, service } = setup();
-      prisma.user.create.mockResolvedValue({ id: 'u1', email: dto.email, role: Role.CUSTOMER });
-
-      const res = await service.register(dto);
-
-      const data = prisma.user.create.mock.calls[0][0].data;
-      expect(data.role).toBe(Role.CUSTOMER);
-      expect(data.passwordHash).toMatch(/^\$argon2id\$/);
-      expect(data.passwordHash).not.toContain(dto.password);
-      expect(res.accessToken).toBe('signed.jwt');
-      expect(res.refreshToken).toHaveLength(64);
-      // only the hash of the refresh token is persisted
-      const stored = prisma.refreshToken.create.mock.calls[0][0].data;
-      expect(stored.tokenHash).toBe(sha(res.refreshToken));
-    });
-
-    it('maps a unique violation to EMAIL_TAKEN', async () => {
-      const { prisma, service } = setup();
-      prisma.user.create.mockRejectedValue(
-        new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x' }),
-      );
-      await expect(service.register(dto)).rejects.toMatchObject({ code: 'EMAIL_TAKEN' });
-    });
+  it('registers a user and issues a stored refresh token', async () => {
+    const { prisma, service } = build();
+    prisma.user.create.mockResolvedValue(user);
+    const res = await service.register({ email: user.email, password: 'password123', name: 'A' });
+    expect(res.accessToken).toBeTruthy();
+    expect(res.refreshToken).toBeTruthy();
+    expect(prisma.refreshToken.create).toHaveBeenCalledTimes(1);
+    // the hash of the password, never the password itself, is persisted
+    const data = prisma.user.create.mock.calls[0][0].data;
+    expect(data.passwordHash).not.toContain('password123');
+    expect(await argon2.verify(data.passwordHash, 'password123')).toBe(true);
   });
 
-  describe('login', () => {
-    it('rejects unknown email and wrong password with the same error', async () => {
-      const { prisma, service } = setup();
-      prisma.user.findUnique.mockResolvedValue(null);
-      await expect(service.login(dto)).rejects.toMatchObject({ code: 'INVALID_CREDENTIALS' });
+  it('maps a unique-email violation to EMAIL_TAKEN', async () => {
+    const { prisma, service } = build();
+    prisma.user.create.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x' }),
+    );
+    await expect(
+      service.register({ email: user.email, password: 'password123', name: 'A' }),
+    ).rejects.toMatchObject({ code: 'EMAIL_TAKEN' });
+  });
 
-      const argon2 = await import('argon2');
-      prisma.user.findUnique.mockResolvedValue({
-        id: 'u1',
-        role: Role.CUSTOMER,
-        passwordHash: await argon2.hash('another-password'),
-      });
-      await expect(service.login(dto)).rejects.toMatchObject({ code: 'INVALID_CREDENTIALS' });
+  it('rejects unknown email and wrong password with the same error', async () => {
+    const { prisma, service } = build();
+    prisma.user.findUnique.mockResolvedValueOnce(null);
+    const unknown = await service.login({ email: 'x@y.z', password: 'whatever1' }).catch((e) => e);
+    prisma.user.findUnique.mockResolvedValueOnce({
+      ...user,
+      passwordHash: await argon2.hash('right-password'),
     });
+    const wrong = await service
+      .login({ email: user.email, password: 'wrong-password' })
+      .catch((e) => e);
+    expect(unknown).toBeInstanceOf(AppException);
+    expect(unknown.getStatus()).toBe(401);
+    expect(wrong.message).toBe(unknown.message);
+  });
 
-    it('returns user without passwordHash on success', async () => {
-      const { prisma, service } = setup();
-      const argon2 = await import('argon2');
-      prisma.user.findUnique.mockResolvedValue({
-        id: 'u1',
-        email: dto.email,
-        role: Role.CUSTOMER,
-        passwordHash: await argon2.hash(dto.password),
-      });
-      const res = await service.login(dto);
-      expect(res.user).not.toHaveProperty('passwordHash');
-      expect(res.accessToken).toBe('signed.jwt');
+  it('logs in with valid credentials and omits the password hash', async () => {
+    const { prisma, service } = build();
+    prisma.user.findUnique.mockResolvedValue({
+      ...user,
+      passwordHash: await argon2.hash('right-password'),
     });
+    const res = await service.login({ email: user.email, password: 'right-password' });
+    expect(res.user).not.toHaveProperty('passwordHash');
+    expect(res.accessToken).toBeTruthy();
   });
 
   describe('refresh', () => {
-    const live = {
-      id: 'rt1',
-      familyId: 'fam1',
-      revokedAt: null,
-      expiresAt: new Date(Date.now() + 60_000),
-      user: { id: 'u1', role: Role.CUSTOMER },
-    };
-
-    it('rotates: revokes the used token and issues a new one in the same family', async () => {
-      const { prisma, service } = setup();
-      prisma.refreshToken.findUnique.mockResolvedValue(live);
-      const res = await service.refresh('raw');
-      expect(prisma.refreshToken.findUnique.mock.calls[0][0].where.tokenHash).toBe(sha('raw'));
-      expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { id: 'rt1', revokedAt: null } }),
-      );
-      expect(prisma.refreshToken.create.mock.calls[0][0].data.familyId).toBe('fam1');
-      expect(res.refreshToken).toBeDefined();
-    });
-
-    it('rejects an unknown token', async () => {
-      const { prisma, service } = setup();
-      prisma.refreshToken.findUnique.mockResolvedValue(null);
-      await expect(service.refresh('x')).rejects.toMatchObject({ code: 'INVALID_REFRESH_TOKEN' });
-    });
-
-    it('rejects an expired token', async () => {
-      const { prisma, service } = setup();
-      prisma.refreshToken.findUnique.mockResolvedValue({
-        ...live,
-        expiresAt: new Date(Date.now() - 1),
+    async function issued() {
+      const ctx = build();
+      ctx.prisma.user.create.mockResolvedValue(user);
+      const { refreshToken } = await ctx.service.register({
+        email: user.email,
+        password: 'password123',
+        name: 'A',
       });
-      await expect(service.refresh('x')).rejects.toMatchObject({ code: 'INVALID_REFRESH_TOKEN' });
+      return { ...ctx, refreshToken };
+    }
+
+    it('rotates a valid token', async () => {
+      const { prisma, service, refreshToken } = await issued();
+      prisma.refreshToken.findUnique.mockResolvedValue({
+        id: 't1',
+        userId: user.id,
+        expiresAt: new Date(Date.now() + 60_000),
+        user: { id: user.id, role: Role.CUSTOMER },
+      });
+      prisma.refreshToken.updateMany.mockResolvedValue({ count: 1 });
+      const res = await service.refresh(refreshToken);
+      expect(res.refreshToken).not.toBe(refreshToken);
     });
 
-    it('detects reuse of a revoked token and revokes the whole family', async () => {
-      const { prisma, service } = setup();
-      prisma.refreshToken.findUnique.mockResolvedValue({ ...live, revokedAt: new Date() });
-      await expect(service.refresh('x')).rejects.toMatchObject({ code: 'REFRESH_TOKEN_REUSED' });
-      expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { familyId: 'fam1', revokedAt: null } }),
-      );
-      expect(prisma.refreshToken.create).not.toHaveBeenCalled();
-    });
-
-    it('treats a lost concurrent claim as reuse', async () => {
-      const { prisma, service } = setup();
-      prisma.refreshToken.findUnique.mockResolvedValue(live);
+    it('revokes all sessions when a used token is replayed', async () => {
+      const { prisma, service, refreshToken } = await issued();
+      prisma.refreshToken.findUnique.mockResolvedValue({
+        id: 't1',
+        userId: user.id,
+        expiresAt: new Date(Date.now() + 60_000),
+        user: { id: user.id, role: Role.CUSTOMER },
+      });
       prisma.refreshToken.updateMany
         .mockResolvedValueOnce({ count: 0 })
-        .mockResolvedValue({ count: 1 });
-      await expect(service.refresh('x')).rejects.toMatchObject({ code: 'INVALID_REFRESH_TOKEN' });
-      expect(prisma.refreshToken.create).not.toHaveBeenCalled();
+        .mockResolvedValueOnce({ count: 3 });
+      await expect(service.refresh(refreshToken)).rejects.toMatchObject({ status: 401 });
+      expect(prisma.refreshToken.updateMany).toHaveBeenLastCalledWith({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: expect.any(Date) },
+      });
+    });
+
+    it('rejects garbage and unknown tokens', async () => {
+      const { prisma, service, refreshToken } = await issued();
+      await expect(service.refresh('not-a-jwt')).rejects.toMatchObject({ status: 401 });
+      prisma.refreshToken.findUnique.mockResolvedValue(null);
+      await expect(service.refresh(refreshToken)).rejects.toMatchObject({ status: 401 });
+    });
+
+    it('rejects expired stored tokens', async () => {
+      const { prisma, service, refreshToken } = await issued();
+      prisma.refreshToken.findUnique.mockResolvedValue({
+        id: 't1',
+        userId: user.id,
+        expiresAt: new Date(Date.now() - 1000),
+        user: { id: user.id, role: Role.CUSTOMER },
+      });
+      await expect(service.refresh(refreshToken)).rejects.toMatchObject({ status: 401 });
     });
   });
 
-  describe('logout', () => {
-    it('revokes the family of a token owned by the user', async () => {
-      const { prisma, service } = setup();
-      prisma.refreshToken.findFirst.mockResolvedValue({ familyId: 'fam1' });
-      await service.logout('u1', 'raw');
-      expect(prisma.refreshToken.findFirst).toHaveBeenCalledWith({
-        where: { tokenHash: sha('raw'), userId: 'u1' },
-      });
-      expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { familyId: 'fam1', revokedAt: null } }),
-      );
-    });
-
-    it('is a no-op for unknown tokens', async () => {
-      const { prisma, service } = setup();
-      prisma.refreshToken.findFirst.mockResolvedValue(null);
-      await service.logout('u1', 'nope');
-      expect(prisma.refreshToken.updateMany).not.toHaveBeenCalled();
-    });
+  it("logout revokes only the caller's own token", async () => {
+    const { prisma, service } = build();
+    prisma.refreshToken.updateMany.mockResolvedValue({ count: 1 });
+    await service.logout('u1', 'tok');
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ userId: 'u1', revokedAt: null }),
+      }),
+    );
   });
 });

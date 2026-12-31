@@ -1,12 +1,10 @@
 generator client {
-  provider        = "prisma-client-js"
-  previewFeatures = ["postgresqlExtensions"]
+  provider = "prisma-client-js"
 }
 
 datasource db {
-  provider   = "postgresql"
-  url        = env("DATABASE_URL")
-  extensions = [pg_trgm]
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
 }
 
 enum Role {
@@ -34,31 +32,27 @@ enum StockReason {
   CHECKOUT
   CANCEL
   ADMIN_ADJUST
-  SEED
 }
 
 model User {
-  id           String   @id @default(uuid()) @db.Uuid
-  email        String   @unique
-  passwordHash String
-  role         Role     @default(CUSTOMER)
-  firstName    String
-  lastName     String
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-
+  id            String         @id @default(uuid()) @db.Uuid
+  email         String         @unique
+  passwordHash  String
+  name          String
+  role          Role           @default(CUSTOMER)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
   addresses     Address[]
   refreshTokens RefreshToken[]
   cart          Cart?
   orders        Order[]
   reviews       Review[]
-
-  @@map("users")
 }
 
 model Address {
   id         String   @id @default(uuid()) @db.Uuid
   userId     String   @db.Uuid
+  recipient  String
   line1      String
   line2      String?
   city       String
@@ -68,162 +62,131 @@ model Address {
   isDefault  Boolean  @default(false)
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
-  @@map("addresses")
 }
 
 model RefreshToken {
   id        String    @id @default(uuid()) @db.Uuid
   userId    String    @db.Uuid
   tokenHash String    @unique
-  familyId  String    @db.Uuid
   expiresAt DateTime
   revokedAt DateTime?
   createdAt DateTime  @default(now())
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
-  @@index([familyId])
-  @@map("refresh_tokens")
 }
 
 model Publisher {
-  id        String    @id @default(uuid()) @db.Uuid
-  name      String    @unique
-  deletedAt DateTime?
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
-
+  id    String @id @default(uuid()) @db.Uuid
+  name  String @unique
   books Book[]
-
-  @@map("publishers")
 }
 
 model Author {
-  id        String    @id @default(uuid()) @db.Uuid
+  id        String       @id @default(uuid()) @db.Uuid
   name      String
   bio       String?
   deletedAt DateTime?
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+  books     BookAuthor[]
 
-  books BookAuthor[]
-
-  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin)
-  @@map("authors")
+  @@index([name])
 }
 
 model Category {
-  id        String    @id @default(uuid()) @db.Uuid
-  name      String    @unique
-  slug      String    @unique
-  parentId  String?   @db.Uuid
+  id        String         @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String         @unique
+  parentId  String?        @db.Uuid
   deletedAt DateTime?
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
-
-  parent   Category?       @relation("CategoryTree", fields: [parentId], references: [id])
-  children Category[]      @relation("CategoryTree")
-  books    BookCategory[]
-
-  @@index([parentId])
-  @@map("categories")
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+  parent    Category?      @relation("CategoryTree", fields: [parentId], references: [id])
+  children  Category[]     @relation("CategoryTree")
+  books     BookCategory[]
 }
 
 model Book {
-  id           String    @id @default(uuid()) @db.Uuid
-  isbn         String    @unique @db.VarChar(13)
-  title        String
-  description  String?
-  priceCents   Int
-  currency     String    @default("USD") @db.VarChar(3)
-  coverUrl     String?
-  publishedAt  DateTime? @db.Date
-  language     String    @default("en") @db.VarChar(8)
-  pageCount    Int?
-  stock        Int       @default(0)
-  ratingAvg    Float     @default(0)
-  ratingCount  Int       @default(0)
-  publisherId  String?   @db.Uuid
-  searchVector Unsupported("tsvector")?
-  deletedAt    DateTime?
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  id          String          @id @default(uuid()) @db.Uuid
+  isbn        String          @unique
+  title       String
+  description String          @default("")
+  priceCents  Int
+  currency    String          @default("USD") @db.VarChar(3)
+  coverUrl    String?
+  publishedAt DateTime?       @db.Date
+  language    String          @default("en") @db.VarChar(8)
+  pageCount   Int?
+  stock       Int             @default(0)
+  // bumped on every stock write; supports optimistic-lock style checks and auditing
+  version     Int             @default(0)
+  ratingAvg   Decimal         @default(0) @db.Decimal(3, 2)
+  ratingCount Int             @default(0)
+  publisherId String?         @db.Uuid
+  deletedAt   DateTime?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+  publisher   Publisher?      @relation(fields: [publisherId], references: [id])
+  authors     BookAuthor[]
+  categories  BookCategory[]
+  cartItems   CartItem[]
+  orderItems  OrderItem[]
+  reviews     Review[]
+  movements   StockMovement[]
 
-  publisher  Publisher?     @relation(fields: [publisherId], references: [id])
-  authors    BookAuthor[]
-  categories BookCategory[]
-  cartItems  CartItem[]
-  orderItems OrderItem[]
-  reviews    Review[]
-  movements  StockMovement[]
-
-  @@index([searchVector], type: Gin)
-  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin)
   @@index([priceCents])
   @@index([publishedAt])
   @@index([ratingAvg])
-  @@index([publisherId])
-  @@map("books")
+  @@index([deletedAt])
 }
 
 model BookAuthor {
   bookId   String @db.Uuid
   authorId String @db.Uuid
-  position Int    @default(0)
-
-  book   Book   @relation(fields: [bookId], references: [id], onDelete: Cascade)
-  author Author @relation(fields: [authorId], references: [id])
+  book     Book   @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  author   Author @relation(fields: [authorId], references: [id])
 
   @@id([bookId, authorId])
   @@index([authorId])
-  @@map("book_authors")
 }
 
 model BookCategory {
-  bookId     String @db.Uuid
-  categoryId String @db.Uuid
-
-  book     Book     @relation(fields: [bookId], references: [id], onDelete: Cascade)
-  category Category @relation(fields: [categoryId], references: [id])
+  bookId     String   @db.Uuid
+  categoryId String   @db.Uuid
+  book       Book     @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id])
 
   @@id([bookId, categoryId])
   @@index([categoryId])
-  @@map("book_categories")
 }
 
 model Cart {
-  id        String   @id @default(uuid()) @db.Uuid
-  userId    String   @unique @db.Uuid
-  updatedAt DateTime @updatedAt
-
-  user  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  items CartItem[]
-
-  @@map("carts")
+  id        String     @id @default(uuid()) @db.Uuid
+  userId    String     @unique @db.Uuid
+  updatedAt DateTime   @updatedAt
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items     CartItem[]
 }
 
 model CartItem {
-  id       String @id @default(uuid()) @db.Uuid
-  cartId   String @db.Uuid
-  bookId   String @db.Uuid
-  quantity Int
-
-  cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
-  book Book @relation(fields: [bookId], references: [id])
+  id        String   @id @default(uuid()) @db.Uuid
+  cartId    String   @db.Uuid
+  bookId    String   @db.Uuid
+  quantity  Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  cart      Cart     @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  book      Book     @relation(fields: [bookId], references: [id])
 
   @@unique([cartId, bookId])
-  @@index([bookId])
-  @@map("cart_items")
 }
 
 model Order {
   id              String      @id @default(uuid()) @db.Uuid
-  orderNumber     String      @unique
   userId          String      @db.Uuid
   status          OrderStatus @default(PENDING)
   currency        String      @db.VarChar(3)
@@ -231,19 +194,16 @@ model Order {
   taxCents        Int
   shippingCents   Int
   totalCents      Int
+  // address snapshot at checkout time, so later address edits do not alter history
   shippingAddress Json
-  version         Int         @default(0)
   createdAt       DateTime    @default(now())
   updatedAt       DateTime    @updatedAt
-
-  user      User            @relation(fields: [userId], references: [id])
-  items     OrderItem[]
-  payments  Payment[]
-  movements StockMovement[]
+  user            User        @relation(fields: [userId], references: [id])
+  items           OrderItem[]
+  payments        Payment[]
 
   @@index([userId, createdAt])
   @@index([status])
-  @@map("orders")
 }
 
 model OrderItem {
@@ -254,33 +214,32 @@ model OrderItem {
   isbnSnapshot   String
   unitPriceCents Int
   quantity       Int
-
-  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  book  Book  @relation(fields: [bookId], references: [id])
+  order          Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  book           Book   @relation(fields: [bookId], references: [id])
 
   @@index([orderId])
   @@index([bookId])
-  @@map("order_items")
 }
 
 model Payment {
   id             String        @id @default(uuid()) @db.Uuid
   orderId        String        @db.Uuid
-  provider       String
-  providerRef    String?
   idempotencyKey String        @unique
+  provider       String
+  providerRef    String?       @unique
   status         PaymentStatus @default(PENDING)
   amountCents    Int
   currency       String        @db.VarChar(3)
-  failureReason  String?
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
-
-  order Order @relation(fields: [orderId], references: [id])
+  order          Order         @relation(fields: [orderId], references: [id])
 
   @@index([orderId])
-  @@index([providerRef])
-  @@map("payments")
+}
+
+model ProcessedWebhookEvent {
+  eventId     String   @id
+  processedAt DateTime @default(now())
 }
 
 model Review {
@@ -288,31 +247,24 @@ model Review {
   userId    String   @db.Uuid
   bookId    String   @db.Uuid
   rating    Int
-  title     String?
-  body      String?
+  comment   String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-  book Book @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book      Book     @relation(fields: [bookId], references: [id])
 
   @@unique([userId, bookId])
   @@index([bookId])
-  @@map("reviews")
 }
 
 model StockMovement {
   id        String      @id @default(uuid()) @db.Uuid
   bookId    String      @db.Uuid
-  orderId   String?     @db.Uuid
   delta     Int
   reason    StockReason
+  orderId   String?     @db.Uuid
   createdAt DateTime    @default(now())
-
-  book  Book   @relation(fields: [bookId], references: [id])
-  order Order? @relation(fields: [orderId], references: [id])
+  book      Book        @relation(fields: [bookId], references: [id])
 
   @@index([bookId])
-  @@index([orderId])
-  @@map("stock_movements")
 }

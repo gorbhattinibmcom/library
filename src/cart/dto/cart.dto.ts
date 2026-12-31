@@ -1,7 +1,7 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { IsInt, IsUUID, Max, Min } from 'class-validator';
 
-export const MAX_LINE_QUANTITY = 100;
+export const MAX_LINE_QUANTITY = 99;
 
 export class AddCartItemDto {
   @ApiProperty()

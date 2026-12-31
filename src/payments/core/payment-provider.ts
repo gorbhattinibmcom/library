@@ -1,24 +1,24 @@
 export const PAYMENT_PROVIDER = Symbol('PAYMENT_PROVIDER');
 
-export interface ChargeRequest {
+export interface CreatePaymentInput {
+  paymentId: string;
   orderId: string;
   amountCents: number;
   currency: string;
-  /** Forwarded to the provider so retries never double-charge. */
+  /** Forwarded so the provider can de-duplicate retries on its side too. */
   idempotencyKey: string;
-  paymentMethod: string;
 }
 
-export interface ChargeResult {
+export interface RefundInput {
   providerRef: string;
-  /** PENDING = the provider will confirm asynchronously via webhook. */
-  status: 'SUCCEEDED' | 'FAILED' | 'PENDING';
-  failureReason?: string;
+  amountCents: number;
+  currency: string;
 }
 
-/** Abstraction over a payment gateway. Swap the implementation to go live. */
+/** What the rest of the app depends on; swap the implementation to use a real gateway. */
 export interface PaymentProvider {
   readonly name: string;
-  charge(req: ChargeRequest): Promise<ChargeResult>;
-  refund(providerRef: string): Promise<void>;
+  /** Starts a payment. Final status arrives later through the signed webhook. */
+  createPayment(input: CreatePaymentInput): Promise<{ providerRef: string }>;
+  refund(input: RefundInput): Promise<void>;
 }

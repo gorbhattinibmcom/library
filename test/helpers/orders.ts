@@ -1,86 +1,80 @@
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
-import { buildSignatureHeader } from '../../src/payments/webhook-signature';
-import { bearer, Session } from './auth';
+import { signPayload } from '../../src/payments/webhook-signature';
+import { bearer, TestUser } from './auth';
 
-export const ADDRESS = {
-  line1: '1 Main St',
+export const address = {
+  recipient: 'Ada Reader',
+  line1: '1 Library Lane',
   city: 'Springfield',
   postalCode: '12345',
   country: 'US',
 };
 
-export async function addAddress(app: INestApplication, s: Session): Promise<string> {
+export async function addAddress(app: INestApplication, user: TestUser): Promise<string> {
   const res = await request(app.getHttpServer())
-    .post('/api/v1/me/addresses')
-    .set(bearer(s))
-    .send(ADDRESS)
+    .post('/api/v1/users/me/addresses')
+    .set(bearer(user))
+    .send(address)
     .expect(201);
   return res.body.id;
 }
 
-export async function addToCart(
+export async function fillCart(
   app: INestApplication,
-  s: Session,
+  user: TestUser,
   items: { bookId: string; quantity: number }[],
-): Promise<void> {
+) {
   for (const item of items) {
     await request(app.getHttpServer())
       .post('/api/v1/cart/items')
-      .set(bearer(s))
+      .set(bearer(user))
       .send(item)
       .expect(201);
   }
 }
 
-export function checkout(app: INestApplication, s: Session, addressId: string) {
-  return request(app.getHttpServer()).post('/api/v1/orders').set(bearer(s)).send({ addressId });
-}
+export const checkout = (app: INestApplication, user: TestUser, addressId: string) =>
+  request(app.getHttpServer()).post('/api/v1/orders').set(bearer(user)).send({ addressId });
 
-/** Registers a customer with an address and the given cart, ready to check out. */
-export async function readyCustomer(
+/** Adds an address, fills the cart and checks out; expects success. */
+export async function placeOrder(
   app: INestApplication,
-  register: () => Promise<Session>,
+  user: TestUser,
   items: { bookId: string; quantity: number }[],
 ) {
-  const s = await register();
-  const addressId = await addAddress(app, s);
-  await addToCart(app, s, items);
-  return { s, addressId };
+  const addressId = await addAddress(app, user);
+  await fillCart(app, user, items);
+  const res = await checkout(app, user, addressId).expect(201);
+  return res.body;
 }
 
-export function pay(
-  app: INestApplication,
-  s: Session,
-  orderId: string,
-  key: string | undefined,
-  paymentMethod?: string,
-) {
-  const req = request(app.getHttpServer()).post(`/api/v1/orders/${orderId}/pay`).set(bearer(s));
-  if (key) req.set('Idempotency-Key', key);
-  return req.send(paymentMethod ? { paymentMethod } : {});
-}
+let keyCounter = 0;
+export const newKey = () => `test-key-${Date.now()}-${keyCounter++}-abcdef`;
 
-export function postWebhook(
+export const pay = (app: INestApplication, user: TestUser, orderId: string, key = newKey()) =>
+  request(app.getHttpServer())
+    .post(`/api/v1/orders/${orderId}/pay`)
+    .set(bearer(user))
+    .set('Idempotency-Key', key);
+
+/** Sends a provider webhook, signed like a real provider would sign it. */
+export function sendWebhook(
   app: INestApplication,
-  event: unknown,
-  opts: { secret?: string; timestamp?: number; body?: string; signWith?: string } = {},
+  event: { eventId: string; type: string; providerRef: string },
+  opts: { signature?: string } = {},
 ) {
-  const raw = opts.body ?? JSON.stringify(event);
-  const secret = opts.secret ?? process.env.PAYMENT_WEBHOOK_SECRET!;
-  const signed = opts.signWith ?? raw;
+  const raw = JSON.stringify(event);
+  const secret = process.env.PAYMENT_WEBHOOK_SECRET as string;
   return request(app.getHttpServer())
     .post('/api/v1/payments/webhook')
     .set('Content-Type', 'application/json')
-    .set('X-Signature', buildSignatureHeader(secret, signed, opts.timestamp))
+    .set('X-Webhook-Signature', opts.signature ?? signPayload(raw, secret))
     .send(raw);
 }
 
-export const succeeded = (providerRef: string) => ({
-  type: 'payment.succeeded',
-  data: { providerRef },
-});
-export const failed = (providerRef: string) => ({
-  type: 'payment.failed',
-  data: { providerRef, failureReason: 'insufficient_funds' },
-});
+let eventCounter = 0;
+export const newEventId = () => `evt_${Date.now()}_${eventCounter++}`;
+
+export const getOrder = (app: INestApplication, user: TestUser, id: string) =>
+  request(app.getHttpServer()).get(`/api/v1/orders/${id}`).set(bearer(user));

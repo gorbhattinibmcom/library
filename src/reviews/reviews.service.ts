@@ -1,133 +1,101 @@
 import { Injectable } from '@nestjs/common';
 import { OrderStatus, Prisma, Role } from '@prisma/client';
 import { AuthUser } from '../auth/auth.types';
-import { Page, PaginationQueryDto, toPage } from '../common/dto/pagination.dto';
+import { PaginationQueryDto, skipTake, toPage } from '../common/dto/pagination.dto';
 import { conflict, forbidden, notFound } from '../common/errors/app.exception';
-import { PrismaService, Tx } from '../common/prisma/prisma.service';
+import { PrismaService } from '../common/prisma/prisma.service';
 import { CreateReviewDto, UpdateReviewDto } from './dto/reviews.dto';
 
-const REVIEW_INCLUDE = { user: { select: { firstName: true } } } satisfies Prisma.ReviewInclude;
+const PURCHASED: OrderStatus[] = [OrderStatus.PAID, OrderStatus.SHIPPED, OrderStatus.DELIVERED];
 
-type ReviewRow = Prisma.ReviewGetPayload<{ include: typeof REVIEW_INCLUDE }>;
-
-export interface ReviewView {
-  id: string;
-  bookId: string;
-  userId: string;
-  reviewer: string;
-  rating: number;
-  title: string | null;
-  body: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-export const toReviewView = (r: ReviewRow): ReviewView => ({
-  id: r.id,
-  bookId: r.bookId,
-  userId: r.userId,
-  reviewer: r.user.firstName,
-  rating: r.rating,
-  title: r.title,
-  body: r.body,
-  createdAt: r.createdAt,
-  updatedAt: r.updatedAt,
-});
+const reviewSelect = {
+  id: true,
+  bookId: true,
+  rating: true,
+  comment: true,
+  createdAt: true,
+  updatedAt: true,
+  user: { select: { name: true } },
+} satisfies Prisma.ReviewSelect;
 
 @Injectable()
 export class ReviewsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async listForBook(bookId: string, query: PaginationQueryDto): Promise<Page<ReviewView>> {
-    await this.assertBookExists(bookId);
+  async listForBook(bookId: string, query: PaginationQueryDto) {
+    const book = await this.prisma.book.findFirst({ where: { id: bookId, deletedAt: null } });
+    if (!book) throw notFound('Book');
     const where = { bookId };
-    const [total, rows] = await this.prisma.$transaction([
+    const [total, items] = await this.prisma.$transaction([
       this.prisma.review.count({ where }),
       this.prisma.review.findMany({
         where,
-        include: REVIEW_INCLUDE,
+        select: reviewSelect,
         orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
-        skip: query.skip,
-        take: query.limit,
+        ...skipTake(query),
       }),
     ]);
-    return toPage(rows.map(toReviewView), total, query.page, query.limit);
+    return toPage(items, total, query.page, query.limit);
   }
 
-  /** Only a customer with a DELIVERED order containing the book may review it, once. */
-  async create(userId: string, bookId: string, dto: CreateReviewDto): Promise<ReviewView> {
-    await this.assertBookExists(bookId);
-    const purchased = await this.prisma.order.count({
-      where: { userId, status: OrderStatus.DELIVERED, items: { some: { bookId } } },
+  /** Only customers with a paid (or later) order containing the book may review it, once. */
+  async create(userId: string, bookId: string, dto: CreateReviewDto) {
+    const book = await this.prisma.book.findFirst({ where: { id: bookId, deletedAt: null } });
+    if (!book) throw notFound('Book');
+
+    const purchased = await this.prisma.orderItem.count({
+      where: { bookId, order: { userId, status: { in: PURCHASED } } },
     });
     if (purchased === 0) {
-      throw forbidden('Only customers who received this book can review it');
+      throw forbidden('Only customers who bought this book can review it');
     }
 
-    try {
-      const id = await this.prisma.$transaction(async (tx) => {
-        await this.lockBook(tx, bookId);
-        const review = await tx.review.create({ data: { userId, bookId, ...dto } });
-        await this.recomputeRating(tx, bookId);
-        return review.id;
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockBook(tx, bookId);
+      const existing = await tx.review.findUnique({
+        where: { userId_bookId: { userId, bookId } },
+        select: { id: true },
       });
-      return await this.get(id);
-    } catch (e) {
-      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
-        throw conflict('ALREADY_REVIEWED', 'You have already reviewed this book');
-      }
-      throw e;
-    }
-  }
-
-  async update(user: AuthUser, id: string, dto: UpdateReviewDto): Promise<ReviewView> {
-    const review = await this.getEntity(id);
-    if (review.userId !== user.id) throw forbidden('You can only edit your own review');
-    await this.prisma.$transaction(async (tx) => {
-      await this.lockBook(tx, review.bookId);
-      await tx.review.update({ where: { id }, data: dto });
-      await this.recomputeRating(tx, review.bookId);
-    });
-    return this.get(id);
-  }
-
-  async remove(user: AuthUser, id: string): Promise<void> {
-    const review = await this.getEntity(id);
-    if (review.userId !== user.id && user.role !== Role.ADMIN) {
-      throw forbidden('You can only delete your own review');
-    }
-    await this.prisma.$transaction(async (tx) => {
-      await this.lockBook(tx, review.bookId);
-      await tx.review.deleteMany({ where: { id } });
-      await this.recomputeRating(tx, review.bookId);
+      if (existing) throw conflict('REVIEW_EXISTS', 'You have already reviewed this book');
+      const review = await tx.review.create({
+        data: { userId, bookId, rating: dto.rating, comment: dto.comment },
+        select: reviewSelect,
+      });
+      await this.recalculateRating(tx, bookId);
+      return review;
     });
   }
 
-  // ---------- internals ----------
-
-  private async get(id: string): Promise<ReviewView> {
-    const row = await this.prisma.review.findUnique({ where: { id }, include: REVIEW_INCLUDE });
-    if (!row) throw notFound('Review');
-    return toReviewView(row);
+  async update(user: AuthUser, id: string, dto: UpdateReviewDto) {
+    const existing = await this.prisma.review.findUnique({ where: { id } });
+    if (!existing || existing.userId !== user.id) throw notFound('Review');
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockBook(tx, existing.bookId);
+      const review = await tx.review.update({ where: { id }, data: dto, select: reviewSelect });
+      await this.recalculateRating(tx, existing.bookId);
+      return review;
+    });
   }
 
-  private async getEntity(id: string) {
-    const review = await this.prisma.review.findUnique({ where: { id } });
-    if (!review) throw notFound('Review');
-    return review;
+  /** Owners can delete their review; admins can delete any (moderation). */
+  async remove(user: AuthUser, id: string) {
+    const existing = await this.prisma.review.findUnique({ where: { id } });
+    if (!existing || (existing.userId !== user.id && user.role !== Role.ADMIN)) {
+      throw notFound('Review');
+    }
+    await this.prisma.$transaction(async (tx) => {
+      await this.lockBook(tx, existing.bookId);
+      await tx.review.delete({ where: { id } });
+      await this.recalculateRating(tx, existing.bookId);
+    });
   }
 
-  private async assertBookExists(bookId: string) {
-    const n = await this.prisma.book.count({ where: { id: bookId, deletedAt: null } });
-    if (n === 0) throw notFound('Book');
+  /** Serializes review writes per book so the stored average never reflects a stale read. */
+  private lockBook(tx: Prisma.TransactionClient, bookId: string) {
+    return tx.$queryRaw`SELECT "id" FROM "Book" WHERE "id" = ${bookId}::uuid FOR UPDATE`;
   }
 
-  /** Serialises concurrent review writes per book so the aggregate below is never stale. */
-  private async lockBook(tx: Tx, bookId: string) {
-    await tx.$queryRaw`SELECT "id" FROM "books" WHERE "id" = ${bookId}::uuid FOR UPDATE`;
-  }
-
-  private async recomputeRating(tx: Tx, bookId: string) {
+  private async recalculateRating(tx: Prisma.TransactionClient, bookId: string) {
     const agg = await tx.review.aggregate({
       where: { bookId },
       _avg: { rating: true },

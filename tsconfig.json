@@ -13,13 +13,14 @@
     "outDir": "./dist",
     "rootDir": ".",
     "baseUrl": "./",
-    "incremental": true,
+    "incremental": false,
     "skipLibCheck": true,
     "strict": true,
-    "isolatedModules": true,
     "strictPropertyInitialization": false,
     "forceConsistentCasingInFileNames": true,
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    "types": ["node", "jest"]
   },
-  "include": ["src/**/*", "test/**/*", "prisma/**/*.ts"]
+  "include": ["src/**/*", "test/**/*", "prisma/**/*"],
+  "exclude": ["node_modules", "dist"]
 }

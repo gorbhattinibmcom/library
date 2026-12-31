@@ -1,250 +1,238 @@
-import { OrderStatus, PaymentStatus, Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { PaymentsService } from './payments.service';
 
-const KEY = 'idem-key-0001';
-
-function setup() {
-  const tx = {
-    payment: {
-      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-      findUniqueOrThrow: jest
-        .fn()
-        .mockResolvedValue({ id: 'p1', orderId: 'o1', providerRef: 'mock_ref' }),
-    },
-    order: {
-      findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 'o1', status: OrderStatus.PENDING }),
-    },
-  };
-  const prisma = {
-    $transaction: jest.fn(async (fn: any) => fn(tx)),
-    order: {
-      findFirst: jest
-        .fn()
-        .mockResolvedValue({ id: 'o1', status: 'PENDING', totalCents: 1100, currency: 'USD' }),
-    },
-    payment: {
-      findUnique: jest.fn().mockResolvedValue(null),
-      findFirst: jest.fn(),
-      create: jest.fn().mockResolvedValue({ id: 'p1', amountCents: 1100, currency: 'USD' }),
-      update: jest.fn().mockResolvedValue({}),
-      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-      findUniqueOrThrow: jest.fn().mockResolvedValue({
-        id: 'p1',
-        status: 'PENDING',
-        amountCents: 1100,
-        currency: 'USD',
-        failureReason: null,
-        providerRef: 'mock_ref',
-        order: { id: 'o1', status: 'PENDING' },
-      }),
-    },
-  };
-  const orders = { transition: jest.fn() };
-  const refunds = { refundPayment: jest.fn() };
-  const provider = {
-    name: 'mock',
-    charge: jest.fn().mockResolvedValue({ providerRef: 'mock_ref', status: 'PENDING' }),
-    refund: jest.fn(),
-  };
-  const service = new PaymentsService(
-    prisma as any,
-    orders as any,
-    refunds as any,
-    provider as any,
-  );
-  return { tx, prisma, orders, refunds, provider, service };
-}
-
-const p2002 = () =>
+const uniqueError = () =>
   new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x' });
 
-describe('PaymentsService.pay', () => {
-  it.each([undefined, '', 'short', 'has spaces in it!', 'x'.repeat(129)])(
-    'rejects an invalid Idempotency-Key %p',
-    async (key) => {
-      const { service, prisma } = setup();
-      await expect(
-        service.pay('u1', 'o1', key, { paymentMethod: 'mock_async' }),
-      ).rejects.toMatchObject({
-        code: 'IDEMPOTENCY_KEY_REQUIRED',
-      });
-      expect(prisma.order.findFirst).not.toHaveBeenCalled();
-    },
-  );
+const paymentRow = (over: Partial<any> = {}) => ({
+  id: 'p1',
+  orderId: 'o1',
+  idempotencyKey: 'key-12345678',
+  provider: 'mock',
+  providerRef: null,
+  status: 'PENDING',
+  amountCents: 1000,
+  currency: 'USD',
+  createdAt: new Date(),
+  order: { userId: 'u1' },
+  ...over,
+});
 
-  it('404s for an order the caller does not own', async () => {
-    const { service, prisma } = setup();
-    prisma.order.findFirst.mockResolvedValue(null);
-    await expect(
-      service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_async' }),
-    ).rejects.toMatchObject({
-      code: 'NOT_FOUND',
+function build() {
+  const tx: any = {
+    processedWebhookEvent: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    payment: { findUnique: jest.fn(), update: jest.fn().mockResolvedValue({}) },
+    order: { findUniqueOrThrow: jest.fn() },
+  };
+  const prisma: any = {
+    payment: { findUnique: jest.fn(), create: jest.fn(), update: jest.fn() },
+    order: { findFirst: jest.fn() },
+    $transaction: jest.fn((fn: any) => fn(tx)),
+  };
+  const orders = { transition: jest.fn().mockResolvedValue({}), issueRefunds: jest.fn() };
+  const provider = {
+    name: 'mock',
+    createPayment: jest.fn().mockResolvedValue({ providerRef: 'ref-1' }),
+    refund: jest.fn(),
+  };
+  const service = new PaymentsService(prisma, orders as any, provider as any);
+  return { tx, prisma, orders, provider, service };
+}
+
+describe('PaymentsService.pay', () => {
+  it('creates a payment for the order total and stores the provider reference', async () => {
+    const { prisma, provider, service } = build();
+    prisma.payment.findUnique.mockResolvedValue(null);
+    prisma.order.findFirst.mockResolvedValue({
+      id: 'o1',
+      status: 'PENDING',
+      totalCents: 1000,
+      currency: 'USD',
     });
-    expect(prisma.order.findFirst).toHaveBeenCalledWith({ where: { id: 'o1', userId: 'u1' } });
+    prisma.payment.create.mockResolvedValue(paymentRow());
+    prisma.payment.update.mockResolvedValue(paymentRow({ providerRef: 'ref-1' }));
+    const res = await service.pay('u1', 'o1', 'key-12345678');
+    expect(res.replayed).toBe(false);
+    expect(res.payment.providerRef).toBe('ref-1');
+    expect(prisma.payment.create.mock.calls[0][0].data).toMatchObject({
+      amountCents: 1000,
+      idempotencyKey: 'key-12345678',
+    });
+    expect(provider.createPayment).toHaveBeenCalledWith(
+      expect.objectContaining({ idempotencyKey: 'key-12345678' }),
+    );
   });
 
-  it('replays a stored result without charging again', async () => {
-    const { service, prisma, provider } = setup();
-    prisma.payment.findUnique.mockResolvedValue({ id: 'p1', orderId: 'o1', amountCents: 1100 });
-    const res = await service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_async' });
+  it('replays an existing payment for the same key without calling the provider', async () => {
+    const { prisma, provider, service } = build();
+    prisma.payment.findUnique.mockResolvedValue(paymentRow({ providerRef: 'ref-1' }));
+    const res = await service.pay('u1', 'o1', 'key-12345678');
     expect(res.replayed).toBe(true);
-    expect(provider.charge).not.toHaveBeenCalled();
+    expect(provider.createPayment).not.toHaveBeenCalled();
     expect(prisma.payment.create).not.toHaveBeenCalled();
   });
 
-  it('rejects a key previously used for another order or amount with 422', async () => {
-    const { service, prisma } = setup();
-    prisma.payment.findUnique.mockResolvedValue({ id: 'p9', orderId: 'other', amountCents: 1100 });
-    await expect(
-      service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_async' }),
-    ).rejects.toMatchObject({
+  it('refuses a key that belongs to another order or user', async () => {
+    const { prisma, service } = build();
+    prisma.payment.findUnique.mockResolvedValue(paymentRow());
+    await expect(service.pay('u1', 'other-order', 'key-12345678')).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
-      status: 422,
     });
-    prisma.payment.findUnique.mockResolvedValue({ id: 'p9', orderId: 'o1', amountCents: 999 });
-    await expect(
-      service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_async' }),
-    ).rejects.toMatchObject({
+    await expect(service.pay('intruder', 'o1', 'key-12345678')).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
     });
   });
 
-  it('refuses to pay an order that is not PENDING', async () => {
-    const { service, prisma } = setup();
-    prisma.order.findFirst.mockResolvedValue({ id: 'o1', status: 'CANCELLED', totalCents: 1100 });
-    await expect(
-      service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_async' }),
-    ).rejects.toMatchObject({
+  it('404s for orders the caller does not own and 409s when not payable', async () => {
+    const { prisma, service } = build();
+    prisma.payment.findUnique.mockResolvedValue(null);
+    prisma.order.findFirst.mockResolvedValue(null);
+    await expect(service.pay('u1', 'o1', 'key-12345678')).rejects.toMatchObject({ status: 404 });
+    prisma.order.findFirst.mockResolvedValue({ id: 'o1', status: 'PAID' });
+    await expect(service.pay('u1', 'o1', 'key-12345678')).rejects.toMatchObject({
       code: 'ORDER_NOT_PAYABLE',
     });
   });
 
-  it('reports PAYMENT_IN_PROGRESS when another active payment blocks the insert', async () => {
-    const { service, prisma, provider } = setup();
-    prisma.payment.create.mockRejectedValue(p2002());
-    await expect(
-      service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_async' }),
-    ).rejects.toMatchObject({
+  it('on a unique violation, replays the racing request with the same key', async () => {
+    const { prisma, service } = build();
+    prisma.payment.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce(paymentRow());
+    prisma.order.findFirst.mockResolvedValue({
+      id: 'o1',
+      status: 'PENDING',
+      totalCents: 1000,
+      currency: 'USD',
+    });
+    prisma.payment.create.mockRejectedValue(uniqueError());
+    await expect(service.pay('u1', 'o1', 'key-12345678')).resolves.toMatchObject({
+      replayed: true,
+    });
+  });
+
+  it('on a unique violation with a different key, reports payment in progress', async () => {
+    const { prisma, service } = build();
+    prisma.payment.findUnique.mockResolvedValue(null);
+    prisma.order.findFirst.mockResolvedValue({
+      id: 'o1',
+      status: 'PENDING',
+      totalCents: 1000,
+      currency: 'USD',
+    });
+    prisma.payment.create.mockRejectedValue(uniqueError());
+    await expect(service.pay('u1', 'o1', 'key-12345678')).rejects.toMatchObject({
       code: 'PAYMENT_IN_PROGRESS',
     });
-    expect(provider.charge).not.toHaveBeenCalled();
   });
 
-  it('treats a lost race on the same key as a replay', async () => {
-    const { service, prisma } = setup();
-    prisma.payment.create.mockRejectedValue(p2002());
-    prisma.payment.findUnique
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ id: 'p1', orderId: 'o1', amountCents: 1100 });
-    const res = await service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_async' });
-    expect(res.replayed).toBe(true);
-  });
-
-  it('charges the order total with the idempotency key and leaves async payments PENDING', async () => {
-    const { service, provider, orders, prisma } = setup();
-    const res = await service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_async' });
-    expect(provider.charge).toHaveBeenCalledWith({
-      orderId: 'o1',
-      amountCents: 1100,
+  it('rethrows unexpected database errors', async () => {
+    const { prisma, service } = build();
+    prisma.payment.findUnique.mockResolvedValue(null);
+    prisma.order.findFirst.mockResolvedValue({
+      id: 'o1',
+      status: 'PENDING',
+      totalCents: 1000,
       currency: 'USD',
-      idempotencyKey: KEY,
-      paymentMethod: 'mock_async',
+    });
+    prisma.payment.create.mockRejectedValue(new Error('db down'));
+    await expect(service.pay('u1', 'o1', 'key-12345678')).rejects.toThrow('db down');
+  });
+
+  it('marks the payment FAILED and returns 502 when the provider errors', async () => {
+    const { prisma, provider, service } = build();
+    prisma.payment.findUnique.mockResolvedValue(null);
+    prisma.order.findFirst.mockResolvedValue({
+      id: 'o1',
+      status: 'PENDING',
+      totalCents: 1000,
+      currency: 'USD',
+    });
+    prisma.payment.create.mockResolvedValue(paymentRow());
+    provider.createPayment.mockRejectedValue(new Error('timeout'));
+    await expect(service.pay('u1', 'o1', 'key-12345678')).rejects.toMatchObject({
+      status: 502,
+      code: 'PAYMENT_PROVIDER_ERROR',
     });
     expect(prisma.payment.update).toHaveBeenCalledWith({
       where: { id: 'p1' },
-      data: { providerRef: 'mock_ref' },
+      data: { status: 'FAILED' },
     });
-    expect(orders.transition).not.toHaveBeenCalled();
-    expect(res.replayed).toBe(false);
-  });
-
-  it('marks the order PAID on an immediate success', async () => {
-    const { service, provider, orders, tx } = setup();
-    provider.charge.mockResolvedValue({ providerRef: 'mock_ref', status: 'SUCCEEDED' });
-    await service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_success' });
-    expect(orders.transition).toHaveBeenCalledWith('o1', OrderStatus.PAID, 'SYSTEM', tx);
-  });
-
-  it('records a decline as FAILED and leaves the order alone', async () => {
-    const { service, provider, orders, prisma } = setup();
-    provider.charge.mockResolvedValue({
-      providerRef: 'r',
-      status: 'FAILED',
-      failureReason: 'card_declined',
-    });
-    await service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_decline' });
-    expect(prisma.payment.updateMany).toHaveBeenCalledWith({
-      where: { id: 'p1', status: PaymentStatus.PENDING },
-      data: { status: PaymentStatus.FAILED, failureReason: 'card_declined' },
-    });
-    expect(orders.transition).not.toHaveBeenCalled();
-  });
-
-  it('refunds and reports ORDER_NOT_PAYABLE when the order was cancelled during payment', async () => {
-    const { service, provider, tx, refunds } = setup();
-    provider.charge.mockResolvedValue({ providerRef: 'mock_ref', status: 'SUCCEEDED' });
-    tx.order.findUniqueOrThrow.mockResolvedValue({ id: 'o1', status: OrderStatus.CANCELLED });
-    await expect(
-      service.pay('u1', 'o1', KEY, { paymentMethod: 'mock_success' }),
-    ).rejects.toMatchObject({
-      code: 'ORDER_NOT_PAYABLE',
-    });
-    expect(refunds.refundPayment).toHaveBeenCalledWith(tx, 'p1', 'mock_ref');
   });
 });
 
 describe('PaymentsService.handleWebhook', () => {
-  const event = (type: 'payment.succeeded' | 'payment.failed', failureReason?: string) => ({
-    type,
-    data: { providerRef: 'mock_ref', failureReason },
-  });
+  const succeeded = { eventId: 'e1', type: 'payment.succeeded' as const, providerRef: 'ref-1' };
+  const failed = { ...succeeded, type: 'payment.failed' as const };
 
-  it('404s for an unknown provider reference', async () => {
-    const { service, prisma } = setup();
-    prisma.payment.findFirst.mockResolvedValue(null);
-    await expect(service.handleWebhook(event('payment.succeeded'))).rejects.toMatchObject({
-      code: 'NOT_FOUND',
-    });
-    expect(prisma.payment.findFirst).toHaveBeenCalledWith({
-      where: { provider: 'mock', providerRef: 'mock_ref' },
-    });
-  });
-
-  it('success: PENDING payment is confirmed and the order becomes PAID', async () => {
-    const { service, prisma, orders, tx } = setup();
-    prisma.payment.findFirst.mockResolvedValue({ id: 'p1' });
-    expect(await service.handleWebhook(event('payment.succeeded'))).toEqual({
+  it('acknowledges duplicate events without touching anything', async () => {
+    const { tx, orders, service } = build();
+    tx.processedWebhookEvent.createMany.mockResolvedValue({ count: 0 });
+    await expect(service.handleWebhook(succeeded)).resolves.toEqual({
       received: true,
-      outcome: 'PAID',
+      duplicate: true,
     });
-    expect(orders.transition).toHaveBeenCalledWith('o1', OrderStatus.PAID, 'SYSTEM', tx);
-  });
-
-  it('success repeated: DUPLICATE and nothing else happens', async () => {
-    const { service, prisma, orders, tx } = setup();
-    prisma.payment.findFirst.mockResolvedValue({ id: 'p1' });
-    tx.payment.updateMany.mockResolvedValue({ count: 0 });
-    expect(await service.handleWebhook(event('payment.succeeded'))).toEqual({
-      received: true,
-      outcome: 'DUPLICATE',
-    });
+    expect(tx.payment.findUnique).not.toHaveBeenCalled();
     expect(orders.transition).not.toHaveBeenCalled();
   });
 
-  it('success for a cancelled order: payment is refunded', async () => {
-    const { service, prisma, tx, refunds, orders } = setup();
-    prisma.payment.findFirst.mockResolvedValue({ id: 'p1' });
-    tx.order.findUniqueOrThrow.mockResolvedValue({ id: 'o1', status: OrderStatus.CANCELLED });
-    expect((await service.handleWebhook(event('payment.succeeded'))).outcome).toBe('REFUNDED');
-    expect(refunds.refundPayment).toHaveBeenCalled();
+  it('404s for unknown payments', async () => {
+    const { tx, service } = build();
+    tx.payment.findUnique.mockResolvedValue(null);
+    await expect(service.handleWebhook(succeeded)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('success on a pending payment of a pending order marks both paid', async () => {
+    const { tx, orders, service } = build();
+    tx.payment.findUnique.mockResolvedValue(paymentRow({ providerRef: 'ref-1' }));
+    tx.order.findUniqueOrThrow.mockResolvedValue({ id: 'o1', status: 'PENDING' });
+    await expect(service.handleWebhook(succeeded)).resolves.toEqual({ received: true });
+    expect(tx.payment.update).toHaveBeenCalledWith({
+      where: { id: 'p1' },
+      data: { status: 'SUCCEEDED' },
+    });
+    expect(orders.transition).toHaveBeenCalledWith(tx, 'o1', 'PAID');
+  });
+
+  it('success for a cancelled order refunds instead of paying', async () => {
+    const { tx, orders, service } = build();
+    tx.payment.findUnique.mockResolvedValue(paymentRow({ providerRef: 'ref-1', status: 'FAILED' }));
+    tx.order.findUniqueOrThrow.mockResolvedValue({ id: 'o1', status: 'CANCELLED' });
+    await service.handleWebhook(succeeded);
+    expect(tx.payment.update).toHaveBeenCalledWith({
+      where: { id: 'p1' },
+      data: { status: 'REFUNDED' },
+    });
+    expect(orders.transition).not.toHaveBeenCalled();
+    expect(orders.issueRefunds).toHaveBeenCalledWith([
+      { providerRef: 'ref-1', amountCents: 1000, currency: 'USD' },
+    ]);
+  });
+
+  it('ignores success events for payments already settled', async () => {
+    const { tx, orders, service } = build();
+    for (const status of ['SUCCEEDED', 'REFUNDED']) {
+      tx.payment.findUnique.mockResolvedValue(paymentRow({ providerRef: 'ref-1', status }));
+      await expect(service.handleWebhook(succeeded)).resolves.toEqual({
+        received: true,
+        ignored: true,
+      });
+    }
     expect(orders.transition).not.toHaveBeenCalled();
   });
 
-  it('failure: marks a PENDING payment FAILED, ignores one that already settled', async () => {
-    const { service, prisma } = setup();
-    prisma.payment.findFirst.mockResolvedValue({ id: 'p1' });
-    expect((await service.handleWebhook(event('payment.failed', 'nsf'))).outcome).toBe('FAILED');
-    prisma.payment.updateMany.mockResolvedValue({ count: 0 });
-    expect((await service.handleWebhook(event('payment.failed'))).outcome).toBe('IGNORED');
+  it('failure event fails only pending payments', async () => {
+    const { tx, service } = build();
+    tx.payment.findUnique.mockResolvedValue(paymentRow({ providerRef: 'ref-1' }));
+    await expect(service.handleWebhook(failed)).resolves.toEqual({ received: true });
+    expect(tx.payment.update).toHaveBeenCalledWith({
+      where: { id: 'p1' },
+      data: { status: 'FAILED' },
+    });
+
+    tx.payment.update.mockClear();
+    tx.payment.findUnique.mockResolvedValue(
+      paymentRow({ providerRef: 'ref-1', status: 'SUCCEEDED' }),
+    );
+    await expect(service.handleWebhook(failed)).resolves.toEqual({ received: true, ignored: true });
+    expect(tx.payment.update).not.toHaveBeenCalled();
   });
 });

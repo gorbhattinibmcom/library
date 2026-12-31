@@ -1,28 +1,22 @@
-import { HttpException, HttpStatus } from '@nestjs/common';
+import { HttpException } from '@nestjs/common';
 
-/** Domain/application error that carries a stable machine-readable code. */
+/** Domain error carrying a stable machine-readable code for the error envelope. */
 export class AppException extends HttpException {
   constructor(
-    status: HttpStatus,
+    status: number,
     public readonly code: string,
     message: string,
-    public readonly details?: unknown,
+    public readonly details: unknown = null,
   ) {
     super({ code, message, details }, status);
   }
 }
 
-export const notFound = (what: string) =>
-  new AppException(HttpStatus.NOT_FOUND, 'NOT_FOUND', `${what} not found`);
-
+export const notFound = (what: string) => new AppException(404, 'NOT_FOUND', `${what} not found`);
 export const conflict = (code: string, message: string, details?: unknown) =>
-  new AppException(HttpStatus.CONFLICT, code, message, details);
-
+  new AppException(409, code, message, details);
 export const badRequest = (code: string, message: string, details?: unknown) =>
-  new AppException(HttpStatus.BAD_REQUEST, code, message, details);
-
-export const forbidden = (message = 'Forbidden') =>
-  new AppException(HttpStatus.FORBIDDEN, 'FORBIDDEN', message);
-
+  new AppException(400, code, message, details);
+export const forbidden = (message = 'Forbidden') => new AppException(403, 'FORBIDDEN', message);
 export const unauthorized = (message = 'Unauthorized') =>
-  new AppException(HttpStatus.UNAUTHORIZED, 'UNAUTHORIZED', message);
+  new AppException(401, 'UNAUTHORIZED', message);

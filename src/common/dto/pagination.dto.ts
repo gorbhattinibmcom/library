@@ -17,17 +17,18 @@ export class PaginationQueryDto {
   @Min(1)
   @Max(100)
   limit: number = 20;
-
-  get skip(): number {
-    return (this.page - 1) * this.limit;
-  }
 }
 
 export interface Page<T> {
-  data: T[];
+  items: T[];
   meta: { page: number; limit: number; total: number; totalPages: number };
 }
 
-export function toPage<T>(data: T[], total: number, page: number, limit: number): Page<T> {
-  return { data, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
+export function toPage<T>(items: T[], total: number, page: number, limit: number): Page<T> {
+  return { items, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
 }
+
+export const skipTake = (q: { page: number; limit: number }) => ({
+  skip: (q.page - 1) * q.limit,
+  take: q.limit,
+});

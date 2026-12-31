@@ -1,60 +1,39 @@
 import { Prisma } from '@prisma/client';
+import { calculateTotals, lineTotal, PricingConfig } from '../common/money/pricing';
 
-export const CART_INCLUDE = {
+export const cartInclude = {
   items: {
-    orderBy: { id: 'asc' },
-    include: {
-      book: {
-        select: {
-          id: true,
-          title: true,
-          isbn: true,
-          coverUrl: true,
-          priceCents: true,
-          currency: true,
-          stock: true,
-          deletedAt: true,
-        },
-      },
-    },
+    orderBy: { createdAt: 'asc' },
+    include: { book: true },
   },
 } satisfies Prisma.CartInclude;
 
-type CartWithItems = Prisma.CartGetPayload<{ include: typeof CART_INCLUDE }>;
-
-export type CartIssue = 'UNAVAILABLE' | 'INSUFFICIENT_STOCK';
+export type CartWithItems = Prisma.CartGetPayload<{ include: typeof cartInclude }>;
 
 /**
- * Cart as shown to the customer. Prices are always the *current* book prices; lines that can no
- * longer be fulfilled are flagged (checkout rejects them).
+ * Cart lines always show the book's current price (the cart stores no price), so what the
+ * customer sees is what checkout will charge. `available` is false when the book was
+ * removed or stock dropped below the requested quantity.
  */
-export function toCartView(cart: CartWithItems | null) {
-  const items = (cart?.items ?? []).map((i) => {
-    const issue: CartIssue | null = i.book.deletedAt
-      ? 'UNAVAILABLE'
-      : i.quantity > i.book.stock
-        ? 'INSUFFICIENT_STOCK'
-        : null;
-    return {
-      bookId: i.book.id,
-      title: i.book.title,
-      isbn: i.book.isbn,
-      coverUrl: i.book.coverUrl,
-      quantity: i.quantity,
-      unitPriceCents: i.book.priceCents,
-      lineTotalCents: i.book.priceCents * i.quantity,
-      currency: i.book.currency,
-      available: i.book.deletedAt ? 0 : i.book.stock,
-      issue,
-    };
-  });
+export function toCartView(cart: CartWithItems | null, pricing: PricingConfig) {
+  const items = (cart?.items ?? []).map((item) => ({
+    bookId: item.bookId,
+    title: item.book.title,
+    isbn: item.book.isbn,
+    coverUrl: item.book.coverUrl,
+    unitPriceCents: item.book.priceCents,
+    currency: item.book.currency,
+    quantity: item.quantity,
+    lineTotalCents: lineTotal(item.book.priceCents, item.quantity),
+    stock: item.book.stock,
+    available: item.book.deletedAt === null && item.book.stock >= item.quantity,
+  }));
+  const subtotal = items.reduce((sum, i) => sum + i.lineTotalCents, 0);
   return {
     items,
-    itemCount: items.reduce((n, i) => n + i.quantity, 0),
-    subtotalCents: items.reduce((n, i) => n + i.lineTotalCents, 0),
+    itemCount: items.reduce((sum, i) => sum + i.quantity, 0),
     currency: items[0]?.currency ?? null,
-    hasIssues: items.some((i) => i.issue !== null),
+    ...calculateTotals(subtotal, pricing),
+    checkoutReady: items.length > 0 && items.every((i) => i.available),
   };
 }
-
-export type CartView = ReturnType<typeof toCartView>;
